@@ -1,0 +1,10 @@
+streamlit
+streamlit-image-coordinates
+pymupdf
+pdfplumber
+pypdfium2
+pytesseract
+pandas
+numpy
+openpyxl
+pillow
