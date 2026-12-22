@@ -19,7 +19,7 @@ from openpyxl.cell.text import InlineFont
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.pagebreak import Break
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 # OCR là tùy chọn: thiếu pytesseract thì app vẫn chạy, chỉ không đọc được trang ảnh scan "trắng chữ"
 try:
@@ -48,16 +48,43 @@ KIND_SCAN_TEXT = "scan_text"  # ảnh scan đã có sẵn lớp chữ (máy scan
 KIND_SCAN = "scan"  # ảnh scan không có chữ -> phải OCR
 
 RENDER_LOCK = threading.Lock()  # thư viện vẽ trang PDF không chạy song song được
-WORKERS = max(1, min(4, (os.cpu_count() or 2)))
+WORKERS = max(1, min(2, (os.cpu_count() or 2)))  # giới hạn 2 luồng để an toàn RAM trên Streamlit Cloud
+
+ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 # ============================================================================
 # Tiện ích chung
 # ============================================================================
+def sanitize_excel_text(value):
+    if value is None:
+        return ""
+    return ILLEGAL_XML_RE.sub("", str(value))
+
+
 def clean_cell(value):
     if value is None:
         return ""
-    return re.sub(r"\s+", " ", str(value)).strip()
+    return re.sub(r"\s+", " ", sanitize_excel_text(value)).strip()
+
+
+def set_safe_cell(cell, value):
+    """Lọc ký tự cấm XML và ngăn chuỗi bắt đầu bằng '=' bị Excel coi là công thức lỗi."""
+    if isinstance(value, CellRichText):
+        cleaned = CellRichText()
+        for item in value:
+            if isinstance(item, TextBlock):
+                cleaned.append(TextBlock(item.font, sanitize_excel_text(item.text)))
+            else:
+                cleaned.append(sanitize_excel_text(item))
+        cell.value = cleaned
+        return
+    if isinstance(value, str):
+        cell.value = sanitize_excel_text(value)
+        if cell.data_type == "f":
+            cell.data_type = "s"
+    else:
+        cell.value = value
 
 
 VN_NUMBER = re.compile(r"^-?\d{1,3}(\.\d{3})+(,\d+)?$|^-?\d+,\d+$|^-?\d+$")
@@ -246,7 +273,9 @@ def words_inside(words, bbox, pad=1.0):
 
 
 def text_of(words):
-    return " ".join(" ".join(w["text"] for seg in l["segments"] for w in seg) for l in group_lines(words))
+    return sanitize_excel_text(
+        " ".join(" ".join(w["text"] for seg in l["segments"] for w in seg) for l in group_lines(words))
+    )
 
 
 # ============================================================================
@@ -313,12 +342,16 @@ def rotate_point(x, y, cx, cy, angle):
 
 
 def _otsu_threshold(gray):
+    if gray.size == 0 or int(gray.max()) - int(gray.min()) < 5:
+        return 128
     hist = np.bincount(gray.ravel(), minlength=256).astype(float)
     total = hist.sum()
     cum, cum_mean = np.cumsum(hist), np.cumsum(hist * np.arange(256))
     w0, w1 = cum, total - cum
     with np.errstate(divide="ignore", invalid="ignore"):
         between = (cum_mean[-1] * w0 / total - cum_mean) ** 2 / (w0 * w1)
+    if np.all(np.isnan(between)):
+        return 128
     return int(min(np.nanargmax(between), 200))
 
 
@@ -497,17 +530,22 @@ def ocr_words(clean, cells_px):
         cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
         return any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in cells_px)
 
+    h_img, w_img = clean.shape[:2]
     page_mask = clean.copy()
     for x0, y0, x1, y1 in cells_px:
-        page_mask[y0:y1, x0:x1] = 255  # che vùng bảng khi OCR cả trang
+        page_mask[max(0, y0):min(h_img, y1), max(0, x0):min(w_img, x1)] = 255  # che vùng bảng khi OCR cả trang
     raw = [w for w in tesseract_words(page_mask, 3) if not in_cell(w["px"])]
 
     pieces, gap = [], 30
     for x0, y0, x1, y1 in cells_px:
-        crop = clean[y0 + 3:y1 - 2, x0 + 3:x1 - 2]
+        cy0, cy1 = max(0, y0 + 3), min(h_img, y1 - 2)
+        cx0, cx1 = max(0, x0 + 3), min(w_img, x1 - 2)
+        if cy1 <= cy0 or cx1 <= cx0:
+            continue
+        crop = clean[cy0:cy1, cx0:cx1]
         if crop.size == 0 or (crop < 140).mean() < 0.003:
             continue
-        pieces.append((crop, x0 + 3, y0 + 3))
+        pieces.append((crop, cx0, cy0))
     if pieces:
         width = max(p[0].shape[1] for p in pieces) + 2 * gap
         # chia thành nhiều ảnh nếu bảng quá dài
@@ -688,21 +726,23 @@ def make_font(words, default_size=10):
     bold = sum(s[1] for s in styles) > len(styles) / 2
     italic = sum(s[2] for s in styles) > len(styles) / 2
     size = Counter(round(w.get("size", default_size) * 2) / 2 for w in words).most_common(1)[0][0]
+    size = max(1.0, min(409.0, float(size)))
     return Font(name=name, bold=bold, italic=italic, size=size)
 
 
 def segment_value(seg, number_style):
-    text = " ".join(w["text"] for w in seg)
+    text = sanitize_excel_text(" ".join(w["text"] for w in seg))
     num, fmt = parse_number(text, number_style)
     if num is not None:
         return num, fmt, make_font(seg)
     runs = []
     for w in seg:
-        style = font_style(w.get("fontname"))[1:] + (round(w.get("size", 10) * 2) / 2,)
+        sz = max(1.0, min(409.0, float(round(w.get("size", 10) * 2) / 2)))
+        style = font_style(w.get("fontname"))[1:] + (sz,)
         if runs and runs[-1][0] == style:
-            runs[-1][1].append(w["text"])
+            runs[-1][1].append(sanitize_excel_text(w["text"]))
         else:
-            runs.append((style, [w["text"]]))
+            runs.append((style, [sanitize_excel_text(w["text"])]))
     if len(runs) == 1:
         return text, None, make_font(seg)
     name = font_style(seg[0].get("fontname"))[0]
@@ -714,7 +754,7 @@ def segment_value(seg, number_style):
 
 
 def pt_to_col_width(pt):
-    return max(0.1, round((pt * 1.04 / 0.75 - 5) / 7, 2))
+    return max(0.5, round((pt * 1.04 / 0.75 - 5) / 7, 2))
 
 
 def has_edge(edges, orient, coord, a, b, tol=2.0):
@@ -740,9 +780,11 @@ def render_pages_to_sheet(ws, pages_data, number_style):
 
     def append_text(cell, value):
         if cell.value in (None, ""):
-            cell.value = value
+            set_safe_cell(cell, value)
         elif value not in (None, ""):
-            cell.value = f"{cell.value} {value}"
+            base = sanitize_excel_text(cell.value)
+            extra = sanitize_excel_text(value)
+            set_safe_cell(cell, f"{base} {extra}".strip())
 
     pages_data = [p for p in pages_data if p["words"]] or pages_data[:1]
 
@@ -802,7 +844,7 @@ def render_pages_to_sheet(ws, pages_data, number_style):
             r = row_of(line["top"] - 1)
             heights[r] = max(heights.get(r, 0), line["bottom"] - line["top"] + 1.5)
         for r, h in heights.items():
-            ws.row_dimensions[r].height = round(h, 2)
+            ws.row_dimensions[r].height = round(max(1.0, min(409.0, float(h))), 2)
 
         # Chữ ngoài bảng
         for line in pdata["lines"]:
@@ -814,7 +856,7 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                 if cell.value not in (None, ""):
                     append_text(cell, str(value))
                     continue
-                cell.value = value
+                set_safe_cell(cell, value)
                 cell.font = font
                 cell.alignment = Alignment(vertical="top", wrap_text=False)
                 if fmt:
@@ -846,7 +888,8 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                         if target.value not in (None, ""):
                             append_text(target, str(value))
                             continue
-                        target.value, target.font = value, font
+                        set_safe_cell(target, value)
+                        target.font = font
                         target.alignment = Alignment(vertical="center")
                         if fmt:
                             target.number_format = fmt
@@ -862,7 +905,7 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                     multi_line = len(lines) > 1
                     text = text_of(cw)
                     num, fmt = parse_number(text, number_style)
-                    cell.value = num if num is not None else text
+                    set_safe_cell(cell, num if num is not None else text)
                     if fmt:
                         cell.number_format = fmt
                     cell.font = make_font(cw)
@@ -1010,51 +1053,61 @@ def style_sheet(ws, df):
 
 def build_table_excel(tables, layout, number_style):
     def convert(df):
-        fmts, out = {}, df.copy()
+        cell_fmts, out = {}, df.copy()
         for c in out.columns:
             vals = []
-            for v in out[c]:
+            for r_idx, v in enumerate(out[c]):
                 num, fmt = parse_number(v, number_style)
-                vals.append(num if num is not None else v)
+                vals.append(num if num is not None else sanitize_excel_text(v))
                 if fmt:
-                    fmts[c] = fmt
+                    cell_fmts[(c, r_idx)] = fmt
             out[c] = pd.Series(vals, dtype=object)
-        return out, fmts
+        return out, cell_fmts
 
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         prepared = [(p, *convert(d)) for p, d in tables]
         sheets = []
         if layout == "Mỗi bảng một sheet":
-            for idx, (pages, df, fmts) in enumerate(prepared, start=1):
-                sheets.append((f"Bang{idx}_Tr{pages}"[:31], df, fmts))
+            for idx, (pages, df, cell_fmts) in enumerate(prepared, start=1):
+                sheets.append((f"Bang{idx}_Tr{pages}"[:31], df, cell_fmts))
         else:
-            frames, fmts_all = [], {}
-            for i, (p, d, f) in enumerate(prepared, start=1):
-                frames.append(d.assign(**{"Trang": p, "Bảng số": i}))
-                fmts_all.update(f)
+            existing_cols = {c for _, d, _ in prepared for c in d.columns}
+            page_col = "Trang_PDF" if "Trang" in existing_cols else "Trang"
+            tbl_col = "Bang_so" if "Bảng số" in existing_cols else "Bảng số"
+            frames, fmts_all, offset = [], {}, 0
+            for i, (p, d, cf) in enumerate(prepared, start=1):
+                frames.append(d.assign(**{page_col: p, tbl_col: i}))
+                for (col, r_idx), fmt in cf.items():
+                    fmts_all[(col, offset + r_idx)] = fmt
+                offset += len(d)
             all_df = pd.concat(frames, ignore_index=True)
-            cols = ["Trang", "Bảng số"] + [c for c in all_df.columns if c not in ("Trang", "Bảng số")]
+            cols = [page_col, tbl_col] + [c for c in all_df.columns if c not in (page_col, tbl_col)]
             sheets.append(("Du_lieu_PDF", all_df[cols].fillna(""), fmts_all))
-        for name, df, fmts in sheets:
+        for name, df, cell_fmts in sheets:
             df.to_excel(writer, index=False, sheet_name=name)
             ws = writer.sheets[name]
             style_sheet(ws, df)
-            for j, c in enumerate(df.columns, start=1):
-                if c in fmts:
-                    for r in range(2, len(df) + 2):
-                        ws.cell(row=r, column=j).number_format = fmts[c]
+            for row in ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=ws.max_column):
+                for cell in row:
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
+            col_map = {c: j for j, c in enumerate(df.columns, start=1)}
+            for (c, r_idx), fmt in cell_fmts.items():
+                j = col_map.get(c)
+                if j is not None:
+                    ws.cell(row=r_idx + 2, column=j).number_format = fmt
     return buffer.getvalue()
 
 
 # ============================================================================
 # Chạy nhiều trang song song + nhớ kết quả từng trang
 # ============================================================================
-@st.cache_data(show_spinner=False, max_entries=10)
+@st.cache_data(show_spinner=False, max_entries=3)
 def normalize_pdf_like_chrome(file_hash, _pdf_bytes, mode):
     """Chuẩn hóa PDF giống Chrome -> In -> Lưu PDF:
-    - NORM_CHROME: ép phẳng form/ghi chú/chữ ký, chuẩn hóa khung giấy & góc xoay về 0°, dọn sạch cấu trúc PDF.
-    - NORM_RASTER: in phẳng từng trang ra ảnh 300 DPI (bỏ lớp chữ lỗi/ẩn) để tự OCR lại sạch sẽ.
+- NORM_CHROME: ép phẳng form/ghi chú/chữ ký, chuẩn hóa khung giấy & góc xoay về 0°, dọn sạch cấu trúc PDF.
+- NORM_RASTER: in phẳng từng trang ra ảnh 300 DPI (bỏ lớp chữ lỗi/ẩn) để tự OCR lại sạch sẽ.
     """
     if mode == NORM_OFF or not PYMUPDF:
         return _pdf_bytes
@@ -1705,7 +1758,7 @@ def page_count(b):
 # ---------------------------------------------------------------------------
 def prepare_stamp(data, remove_white=True, threshold=225):
     """Ảnh chữ ký/con dấu -> PNG nền trong suốt. Trả về (png bytes, tỉ lệ cao/rộng)."""
-    img = Image.open(io.BytesIO(data)).convert("RGBA")
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGBA")
     if remove_white:
         arr = np.array(img).astype(np.float32)
         rgb = arr[:, :, :3]
@@ -1720,6 +1773,82 @@ def prepare_stamp(data, remove_white=True, threshold=225):
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue(), img.height / max(img.width, 1)
+
+
+def remove_signature_bg(img_bytes, threshold=215, softness=45, darken=1.2, mode="original"):
+    """Tách nền ảnh chữ ký / con dấu thành PNG trong suốt tự nhiên (Soft Alpha + khử bóng đổ)."""
+    raw_img = ImageOps.exif_transpose(Image.open(io.BytesIO(img_bytes)))
+    if raw_img.mode in ("RGBA", "LA") or (raw_img.mode == "P" and "transparency" in raw_img.info):
+        rgba = raw_img.convert("RGBA")
+        white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        img = Image.alpha_composite(white_bg, rgba).convert("RGB")
+    else:
+        img = raw_img.convert("RGB")
+    arr = np.asarray(img, dtype=np.float32)
+
+    # 1. Ước lượng nền giấy bằng blur mạnh (thu nhỏ trước để chạy nhanh trên Cloud)
+    gray = img.convert("L")
+    w0, h0 = gray.size
+    max_bg_dim = 600
+    if max(w0, h0) > max_bg_dim:
+        scale = max_bg_dim / max(w0, h0)
+        bg_small = gray.resize((max(1, int(w0 * scale)), max(1, int(h0 * scale))), Image.BILINEAR)
+        radius = max(10, min(bg_small.size) // 15)
+        bg_blur = bg_small.filter(ImageFilter.GaussianBlur(radius=radius)).resize((w0, h0), Image.BILINEAR)
+    else:
+        radius = max(15, min(w0, h0) // 15)
+        bg_blur = gray.filter(ImageFilter.GaussianBlur(radius=radius))
+    bg_arr = np.maximum(np.asarray(bg_blur, dtype=np.float32), 1.0)
+
+    gray_arr = np.asarray(gray, dtype=np.float32)
+    norm = np.clip((gray_arr / bg_arr) * 255.0, 0, 255)
+
+    # 2. Tính kênh Alpha chuyển mờ ở rìa nét bút
+    low = max(0, threshold - softness)
+    high = min(255, threshold)
+    if high <= low:
+        alpha = np.where(norm < threshold, 255.0, 0.0)
+    else:
+        alpha = np.clip((high - norm) / (high - low), 0.0, 1.0)
+
+    alpha = np.power(alpha, 1.0 / max(darken, 0.2))
+    alpha_u8 = (alpha * 255.0).astype(np.uint8)
+
+    # 3. Chọn màu mực
+    if mode == "blue":
+        rgb = np.zeros_like(arr, dtype=np.uint8)
+        rgb[..., 0], rgb[..., 1], rgb[..., 2] = 20, 65, 175
+    elif mode == "black":
+        rgb = np.full_like(arr, 25, dtype=np.uint8)
+    else:
+        rgb = np.clip(arr * (255.0 / np.maximum(bg_arr[..., None], 180.0)), 0, 255).astype(np.uint8)
+
+    out_img = Image.fromarray(np.dstack([rgb, alpha_u8]), mode="RGBA")
+
+    # 4. Cắt sát viền trống quanh chữ ký
+    bbox = out_img.split()[3].getbbox()
+    if bbox:
+        out_img = out_img.crop(bbox)
+
+    buf = io.BytesIO()
+    out_img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def make_checker_preview(png_bytes, cell=12):
+    """Đặt chữ ký lên nền ô caro nhạt để dễ kiểm tra độ sạch khi tách nền."""
+    sig = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    sig.thumbnail((480, 320), Image.LANCZOS)
+    w, h = sig.size
+    pad = 16
+    cw, ch = w + pad * 2, h + pad * 2
+    yy, xx = np.indices((ch, cw))
+    grid = ((xx // cell) + (yy // cell)) % 2
+    bg = np.where(grid[..., None] == 0, 245, 225).astype(np.uint8)
+    bg = np.repeat(bg, 3, axis=2)
+    canvas = Image.fromarray(bg, mode="RGB").convert("RGBA")
+    canvas.alpha_composite(sig, (pad, pad))
+    return canvas.convert("RGB")
 
 
 def insert_stamp(b, pages, cx, cy, width_pt, png, ratio):
@@ -1874,25 +2003,29 @@ def ui_excel():
             def on_progress(done, total):
                 progress.progress(done / total, text=f"Đã xử lý {done}/{total} trang...")
 
-            page_results = process_pages(
-                pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_stamps, bool(clean_scan and use_ocr), on_progress
-            )
-            progress.progress(1.0, text="Đang tạo file Excel...")
-            base = uploaded.name.rsplit(".", 1)[0]
-            has_content = any(d["words"] for _, d in page_results)
-            if mode == MODE_LAYOUT:
-                excel = build_layout_excel(page_results, number_style, one_sheet_per_page) if has_content else None
-                result = {"mode": mode, "excel": excel, "n_tables": sum(len(d["tables"]) for _, d in page_results),
-                          "pages": len(pages)}
-            else:
-                tables = tables_from_results(page_results, first_row_header)
-                labeled = merge_continued_tables(tables) if merge_pages else [(str(p), d) for p, d in tables]
-                excel = build_table_excel(labeled, layout, number_style) if labeled else None
-                result = {"mode": mode, "excel": excel, "tables": labeled}
-            progress.progress(1.0, text="Xong!")
-            n_ocr = sum(1 for _, d in page_results if d["kind"] != KIND_VECTOR)
-            result.update(name=uploaded.name, file=base + ".xlsx", scanned=n_ocr)
-            st.session_state["result"] = result
+            try:
+                page_results = process_pages(
+                    pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_stamps, bool(clean_scan and use_ocr), on_progress
+                )
+                progress.progress(1.0, text="Đang tạo file Excel...")
+                base = uploaded.name.rsplit(".", 1)[0]
+                has_content = any(d["words"] for _, d in page_results)
+                if mode == MODE_LAYOUT:
+                    excel = build_layout_excel(page_results, number_style, one_sheet_per_page) if has_content else None
+                    result = {"mode": mode, "excel": excel, "n_tables": sum(len(d["tables"]) for _, d in page_results),
+                              "pages": len(pages)}
+                else:
+                    tables = tables_from_results(page_results, first_row_header)
+                    labeled = merge_continued_tables(tables) if merge_pages else [(str(p), d) for p, d in tables]
+                    excel = build_table_excel(labeled, layout, number_style) if labeled else None
+                    result = {"mode": mode, "excel": excel, "tables": labeled}
+                progress.progress(1.0, text="Xong!")
+                n_ocr = sum(1 for _, d in page_results if d["kind"] != KIND_VECTOR)
+                result.update(name=uploaded.name, file=base + ".xlsx", scanned=n_ocr)
+                st.session_state["result"] = result
+            except Exception as e:
+                st.error(f"Lỗi khi xuất Excel ({type(e).__name__}): {e}")
+                return
 
         result = st.session_state.get("result")
         if result and result["name"] == uploaded.name:
@@ -2230,12 +2363,38 @@ def ui_stamp(b, page_no, zoom, doc_hash, n):
         if not up:
             st.info("Tải ảnh chữ ký hoặc con dấu lên (chụp/scan trên giấy trắng là được).")
             return
-        remove_white = st.checkbox("Xoá nền trắng (làm trong suốt)", value=True)
-        png, ratio = prepare_stamp(up.getvalue(), remove_white)
-        st.image(png, width=140)
-        width_mm = st.slider("Chiều rộng (mm)", 10, 150, 40)
+
+        remove_bg = st.checkbox("Tách nền tự nhiên (giữ nét mềm)", value=True, key="stamp_rm_bg")
+        if remove_bg:
+            threshold = st.slider(
+                "Ngưỡng tách nền", 120, 250, 215, key="stamp_thresh",
+                help="Giảm xuống nếu nền giấy còn xám; tăng lên nếu nét bút mảnh bị mất."
+            )
+            darken = st.slider(
+                "Độ đậm nét", 0.5, 2.5, 1.25, 0.05, key="stamp_darken",
+                help="Kéo lớn hơn 1.0 để nét bút đậm và rõ hơn."
+            )
+            color_label = st.radio(
+                "Màu mực", ["Gốc", "Xanh bút bi", "Đen"], horizontal=True, key="stamp_color"
+            )
+            mode_map = {"Gốc": "original", "Xanh bút bi": "blue", "Đen": "black"}
+            png = remove_signature_bg(
+                up.getvalue(),
+                threshold=threshold,
+                softness=45,
+                darken=darken,
+                mode=mode_map[color_label],
+            )
+            sig_img = Image.open(io.BytesIO(png))
+            ratio = sig_img.height / max(sig_img.width, 1)
+            st.image(make_checker_preview(png), caption="Xem trước sau tách nền", width=220)
+        else:
+            png, ratio = prepare_stamp(up.getvalue(), remove_white=False)
+            st.image(png, caption="Ảnh gốc", width=180)
+
+        width_mm = st.slider("Chiều rộng (mm)", 10, 150, 40, key="stamp_w_mm")
         width_pt = width_mm / 25.4 * 72
-        where = st.radio("Đặt vào", ["Trang đang xem", "Nhiều trang"], horizontal=True)
+        where = st.radio("Đặt vào", ["Trang đang xem", "Nhiều trang"], horizontal=True, key="stamp_where")
         pages = [page_no]
         if where == "Nhiều trang":
             txt = st.text_input("Các trang (VD: 1-3, 5)", "", key="stamp_pages")
@@ -2246,11 +2405,14 @@ def ui_stamp(b, page_no, zoom, doc_hash, n):
                 return
         pos = ed["stamp_pos"]
         if pos and pos[0] == page_no:
-            if st.button("✅ Đặt vào PDF", type="primary", width="stretch"):
-                ed_commit(insert_stamp(b, pages, pos[1], pos[2], width_pt, png, ratio), f"Đã chèn vào {len(pages)} trang")
+            if st.button("✅ Đặt vào PDF", type="primary", width="stretch", key="stamp_apply"):
+                ed_commit(
+                    insert_stamp(b, pages, pos[1], pos[2], width_pt, png, ratio),
+                    f"Đã chèn vào {len(pages)} trang"
+                )
                 st.rerun()
         else:
-            st.info("👈 Bấm vào trang để chọn vị trí đặt (tâm của ảnh).")
+            st.info("👈 Bấm vào trang bên trái để chọn vị trí đặt (tâm của ảnh).")
     with left:
         pos = ed["stamp_pos"]
         preview = (png, pos[1], pos[2], width_pt, ratio) if pos and pos[0] == page_no else None
