@@ -2353,7 +2353,111 @@ def ui_pages(b, n, doc_hash):
                 msg += f", xoá {removed} trang"
             ed_commit(apply_sorter_result(b, value), msg)
             st.rerun()
+STAMP_PLACER_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;font-family:"Source Sans Pro",-apple-system,sans-serif;color:#31333f}
+.bar{display:flex;gap:8px;align-items:center;margin:0 0 8px 0;flex-wrap:wrap}
+button{border:1px solid #d0d3da;background:#fff;border-radius:8px;padding:6px 14px;cursor:pointer;font-size:14px}
+button.primary{background:#ff4b4b;border-color:#ff4b4b;color:#fff;font-weight:600}
+.info{font-size:13px;color:#6b6f7b}
+.stage{position:relative;display:inline-block;border:1px solid #d0d3da;border-radius:6px;overflow:hidden;
+  box-shadow:0 1px 4px rgba(0,0,0,.12);user-select:none;touch-action:none;max-width:100%}
+.stage img.bg{display:block;max-width:100%;height:auto;pointer-events:none}
+.box{position:absolute;cursor:move;outline:1.5px dashed #ff4b4b;box-sizing:border-box}
+.box img{display:block;width:100%;height:100%;pointer-events:none}
+.handle{position:absolute;right:-7px;bottom:-7px;width:14px;height:14px;background:#ff4b4b;
+  border:2px solid #fff;border-radius:50%;cursor:nwse-resize}
+</style></head><body>
+<div class="bar">
+  <button id="apply" class="primary">✅ Đặt vào PDF tại vị trí này</button>
+  <button id="center">↺ Về giữa trang</button>
+  <span class="info">Kéo hình để di chuyển · kéo chấm đỏ ở góc để đổi cỡ</span>
+</div>
+<div class="stage" id="stage">
+  <img class="bg" id="bg">
+  <div class="box" id="box">
+    <img id="stamp">
+    <div class="handle" id="handle"></div>
+  </div>
+</div>
+<script>
+function send(type,data){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data||{}),"*")}
+let pageW=595,pageH=842,ratio=0.5,cx=0.72,cy=0.80,wf=0.18,lastKey=null;
+const stage=document.getElementById("stage"),bg=document.getElementById("bg"),
+      box=document.getElementById("box"),stampImg=document.getElementById("stamp"),
+      handle=document.getElementById("handle");
 
+function fitHeight(){send("streamlit:setFrameHeight",{height:document.body.scrollHeight+12})}
+function drawBox(){
+  const sw=bg.clientWidth,sh=bg.clientHeight;
+  if(!sw||!sh)return;
+  const bw=Math.max(20,wf*sw),bh=bw*ratio;
+  box.style.width=bw+"px";
+  box.style.height=bh+"px";
+  box.style.left=(cx*sw-bw/2)+"px";
+  box.style.top=(cy*sh-bh/2)+"px";
+}
+
+let mode=null,startX=0,startY=0,origCx=0,origCy=0,origWf=0;
+box.addEventListener("pointerdown",e=>{
+  if(e.target===handle)return;
+  mode="drag";startX=e.clientX;startY=e.clientY;origCx=cx;origCy=cy;
+  box.setPointerCapture(e.pointerId);
+});
+handle.addEventListener("pointerdown",e=>{
+  e.stopPropagation();
+  mode="resize";startX=e.clientX;startY=e.clientY;origWf=wf;
+  handle.setPointerCapture(e.pointerId);
+});
+window.addEventListener("pointermove",e=>{
+  if(!mode)return;
+  const sw=bg.clientWidth,sh=bg.clientHeight;
+  if(mode==="drag"){
+    cx=Math.max(0.02,Math.min(0.98,origCx+(e.clientX-startX)/sw));
+    cy=Math.max(0.02,Math.min(0.98,origCy+(e.clientY-startY)/sh));
+  }else if(mode==="resize"){
+    wf=Math.max(0.04,Math.min(0.90,origWf+(e.clientX-startX)/sw));
+  }
+  drawBox();
+});
+window.addEventListener("pointerup",()=>{mode=null});
+window.addEventListener("resize",()=>{drawBox();fitHeight()});
+
+document.getElementById("center").onclick=()=>{cx=0.5;cy=0.5;drawBox()};
+document.getElementById("apply").onclick=()=>{
+  send("streamlit:setComponentValue",{value:{cx:cx*pageW,cy:cy*pageH,w:wf*pageW,nonce:Date.now()},dataType:"json"});
+};
+
+window.addEventListener("message",e=>{
+  const d=e.data;if(!d||d.type!=="streamlit:render")return;
+  const a=d.args;
+  pageW=a.page_w;pageH=a.page_h;ratio=a.ratio;
+  if(stampImg.src!==a.stamp_src)stampImg.src=a.stamp_src;
+  if(a.reset_key!==lastKey){
+    lastKey=a.reset_key;
+    bg.src=a.bg_src;
+    bg.onload=()=>{drawBox();setTimeout(fitHeight,60)};
+  }else{
+    drawBox();setTimeout(fitHeight,60);
+  }
+});
+send("streamlit:componentReady",{apiVersion:1});
+</script></body></html>"""
+
+
+def stamp_placer_component():
+    import tempfile
+    import streamlit.components.v1 as components
+
+    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_stamp_placer_v1")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "index.html")
+    if not os.path.exists(path) or open(path, encoding="utf-8").read() != STAMP_PLACER_HTML:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(STAMP_PLACER_HTML)
+    return components.declare_component("stamp_placer", path=folder)
+
+
+STAMP_PLACER = stamp_placer_component()
 
 def ui_stamp(b, page_no, zoom, doc_hash, n):
     ed = ed_state()
@@ -2392,8 +2496,6 @@ def ui_stamp(b, page_no, zoom, doc_hash, n):
             png, ratio = prepare_stamp(up.getvalue(), remove_white=False)
             st.image(png, caption="Ảnh gốc", width=180)
 
-        width_mm = st.slider("Chiều rộng (mm)", 10, 150, 40, key="stamp_w_mm")
-        width_pt = width_mm / 25.4 * 72
         where = st.radio("Đặt vào", ["Trang đang xem", "Nhiều trang"], horizontal=True, key="stamp_where")
         pages = [page_no]
         if where == "Nhiều trang":
@@ -2403,27 +2505,39 @@ def ui_stamp(b, page_no, zoom, doc_hash, n):
             except ValueError:
                 st.error("Số trang không hợp lệ.")
                 return
-        pos = ed["stamp_pos"]
-        if pos and pos[0] == page_no:
-            if st.button("✅ Đặt vào PDF", type="primary", width="stretch", key="stamp_apply"):
-                ed_commit(
-                    insert_stamp(b, pages, pos[1], pos[2], width_pt, png, ratio),
-                    f"Đã chèn vào {len(pages)} trang"
-                )
-                st.rerun()
-        else:
-            st.info("👈 Bấm vào trang bên trái để chọn vị trí đặt (tâm của ảnh).")
+        st.info("👈 Kéo chữ ký/con dấu trên trang bên trái, kéo chấm đỏ ở góc để đổi cỡ, rồi bấm **✅ Đặt vào PDF tại vị trí này**.")
+
     with left:
-        pos = ed["stamp_pos"]
-        preview = (png, pos[1], pos[2], width_pt, ratio) if pos and pos[0] == page_no else None
-        img = render_page(b, page_no, zoom, stamp=preview) if preview else cached_render(doc_hash, page_no, zoom, b)
-        pt = clicked_point(img, f"stamp_{page_no}_{ed['ver']}", b, page_no)
-        if pt:
-            (sx_, sy_), _ = pt
-            ed["stamp_pos"] = (page_no, sx_, sy_)
+        import base64
+
+        doc_tmp = _doc(b)
+        pg_tmp = doc_tmp[page_no - 1]
+        pw, ph = float(pg_tmp.rect.width), float(pg_tmp.rect.height)
+        doc_tmp.close()
+
+        bg_img = cached_render(doc_hash, page_no, zoom, b)
+        bg_buf = io.BytesIO()
+        bg_img.save(bg_buf, format="JPEG", quality=85)
+        bg_url = "data:image/jpeg;base64," + base64.b64encode(bg_buf.getvalue()).decode()
+        stamp_url = "data:image/png;base64," + base64.b64encode(png).decode()
+
+        res = STAMP_PLACER(
+            bg_src=bg_url,
+            stamp_src=stamp_url,
+            page_w=pw,
+            page_h=ph,
+            ratio=ratio,
+            reset_key=f"{doc_hash}_{page_no}_{ed['ver']}",
+            key=f"placer_{doc_hash}_{page_no}_{ed['ver']}",
+            default=None,
+        )
+        if res and res.get("nonce") != ed.get("placer_nonce"):
+            ed["placer_nonce"] = res["nonce"]
+            ed_commit(
+                insert_stamp(b, pages, float(res["cx"]), float(res["cy"]), float(res["w"]), png, ratio),
+                f"Đã chèn vào {len(pages)} trang",
+            )
             st.rerun()
-
-
 def ui_edit():
     if not PYMUPDF or not CLICK_OK:
         st.error("Cần cài thêm thư viện. Mở Terminal và chạy:")
@@ -2469,8 +2583,6 @@ def ui_edit():
         ui_pages(b, n, doc_hash)
     with t3:
         ui_stamp(b, page_no, zoom, doc_hash, n)
-
-
 def ui_merge_split():
     if not PYMUPDF:
         st.error("Cần cài thêm thư viện. Mở Terminal và chạy:")
@@ -2536,8 +2648,6 @@ def ui_merge_split():
                     z.writestr(f"{base}_trang_{label}.pdf", extract_pages(b, g))
             st.download_button(f"⬇️ Tải {len(groups)} file (nén .zip)", buf.getvalue(), file_name=f"{base}_da_tach.zip",
                                mime="application/zip", type="primary")
-
-
 # ---------------------------------------------------------------------------
 # Trang chính
 # ---------------------------------------------------------------------------
