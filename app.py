@@ -2833,7 +2833,7 @@ except ImportError:
 
 
 AI_PDF_DPI = 150
-AI_MODEL_OPTIONS = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"]
+AI_MODEL_OPTIONS = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.5-pro"]
 
 if GEMINI_LIBS:
     class TablePageEntry(BaseModel):
