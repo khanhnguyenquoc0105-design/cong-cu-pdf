@@ -2536,7 +2536,7 @@ button.primary{background:#ff4b4b;border-color:#ff4b4b;color:#fff;font-weight:60
 </div></div>
 <script>
 function send(type,data){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data||{}),"*")}
-let pageW=595,pageH=842,ratio=0.5,cx=0.72,cy=0.80,wf=0.18,lastKey=null;
+let pageW=595,pageH=842,ratio=0.5,cx=0.72,cy=0.80,wf=0.18,lastKey=null,lastStampWf=null;
 const stage=document.getElementById("stage"),bg=document.getElementById("bg"),
       box=document.getElementById("box"),stampImg=document.getElementById("stamp"),
       handle=document.getElementById("handle");
@@ -2603,11 +2603,17 @@ window.addEventListener("message",e=>{
   const syncLayout=()=>{requestAnimationFrame(()=>{drawBox();fitHeight();});};
   if(a.reset_key!==lastKey){
     lastKey=a.reset_key;
-    cx=0.72;cy=0.80;wf=0.18;
+    cx=0.72;cy=0.80;
+    wf=(typeof a.stamp_wf==="number")?a.stamp_wf:0.18;
+    lastStampWf=wf;
     bg.onload=syncLayout;
     bg.src=a.bg_src;
     if(bg.complete&&bg.naturalWidth>0)syncLayout();
   }else{
+    if(typeof a.stamp_wf==="number"&&a.stamp_wf!==lastStampWf){
+      lastStampWf=a.stamp_wf;
+      wf=a.stamp_wf;
+    }
     syncLayout();
   }
 });
@@ -2619,7 +2625,7 @@ def stamp_placer_component():
     import tempfile
     import streamlit.components.v1 as components
 
-    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_stamp_placer_v4")
+    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_stamp_placer_v5")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "index.html")
     if os.path.exists(path):
@@ -2672,6 +2678,15 @@ def ui_stamp(b, page_no, zoom, doc_hash, n, disp_w=None):
             png, ratio = prepare_stamp(up.getvalue(), remove_white=False)
             st.image(png, caption="Ảnh gốc", width=180)
 
+        stamp_pct = st.slider(
+            "Cỡ chữ ký / con dấu (% chiều rộng trang)",
+            min_value=5,
+            max_value=80,
+            value=18,
+            step=1,
+            key="stamp_size_pct",
+            help="Kéo để chỉnh nhanh to/nhỏ con dấu hoặc chữ ký (vẫn có thể kéo chấm đỏ ở góc trực tiếp trên trang).",
+        )
         where = st.radio("Đặt vào", ["Trang đang xem", "Nhiều trang"], horizontal=True, key="stamp_where")
         pages = [page_no]
         if where == "Nhiều trang":
@@ -2704,6 +2719,7 @@ def ui_stamp(b, page_no, zoom, doc_hash, n, disp_w=None):
             page_h=ph,
             ratio=ratio,
             disp_w=disp_w,
+            stamp_wf=stamp_pct / 100.0,
             reset_key=f"{doc_hash}_{page_no}_{ed['ver']}",
             key=f"placer_{doc_hash}_{page_no}_{ed['ver']}",
             default=None,
