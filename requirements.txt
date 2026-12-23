@@ -8,3 +8,4 @@ pandas
 numpy
 openpyxl
 pillow
+google-genai

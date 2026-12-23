@@ -1,10 +1,13 @@
 import hashlib
 import io
+import json
 import math
 import os
+import random
 import re
 import shutil
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -1070,7 +1073,8 @@ def build_table_excel(tables, layout, number_style):
         sheets = []
         if layout == "Mỗi bảng một sheet":
             for idx, (pages, df, cell_fmts) in enumerate(prepared, start=1):
-                sheets.append((f"Bang{idx}_Tr{pages}"[:31], df, cell_fmts))
+                safe_name = re.sub(r"[:\\/?*\[\]]", "_", f"Bang{idx}_Tr{pages}")[:31]
+                sheets.append((safe_name, df, cell_fmts))
         else:
             existing_cols = {c for _, d, _ in prepared for c in d.columns}
             page_col = "Trang_PDF" if "Trang" in existing_cols else "Trang"
@@ -1136,7 +1140,7 @@ def normalize_pdf_like_chrome(file_hash, _pdf_bytes, mode):
         src.close()
 
 
-@st.cache_data(show_spinner=False, max_entries=20)
+@st.cache_data(show_spinner=False, max_entries=5)
 def inspect_pdf(file_hash, _pdf_bytes):
     """Đọc thông tin file 1 lần (không đọc lại mỗi lần bấm nút)."""
     with pdfplumber.open(io.BytesIO(_pdf_bytes)) as pdf:
@@ -1906,87 +1910,93 @@ def displayed_to_pdf(b, page_no, x, y, disp_w, disp_h):
 # ============================================================================
 # Giao diện
 # ============================================================================
+ENGINE_BASIC = "⚡ Cơ bản (pdfplumber / Tesseract)"
+ENGINE_AI = "✨ AI (Gemini — cho PDF scan mờ / nghiêng)"
+
+
 def ui_excel():
-    st.caption("Đọc được PDF xuất từ phần mềm, PDF scan đã có chữ, và PDF ảnh scan (cần cài OCR).")
     uploaded = st.file_uploader("Tải lên file PDF", type=["pdf"], key="excel_up")
 
-    if uploaded:
-        raw_bytes = uploaded.getvalue()
-        raw_hash = hashlib.md5(raw_bytes).hexdigest()
+    if not uploaded:
+        st.session_state.pop("result", None)
+        st.session_state.pop("page_cache", None)
+        st.session_state.pop("ai_page_cache", None)
+        return
 
-        norm_options = [NORM_CHROME, NORM_RASTER, NORM_OFF] if PYMUPDF else [NORM_OFF]
-        norm_mode = st.selectbox(
-            "🖨️ Chuẩn hóa PDF trước khi đọc",
-            norm_options,
-            index=0,
-            help="Chuẩn hóa cấu trúc: ép phẳng form/ghi chú, chuẩn hóa khung trang và dọn cấu trúc PDF giống mở Chrome → In → Lưu PDF. "
-            "In phẳng thành ảnh 300 DPI: dùng khi file bị lỗi font tiếng Việt hoặc lớp chữ scan bị loạn.",
-        )
-        if norm_mode == NORM_RASTER and not OCR_READY:
-            st.warning(f"Máy chưa cài OCR ({OCR_MSG}) nên chế độ in phẳng thành ảnh sẽ không đọc được chữ. Hãy chọn **Chuẩn hóa cấu trúc**.")
+    raw_bytes = uploaded.getvalue()
+    raw_hash = hashlib.md5(raw_bytes).hexdigest()
 
-        try:
-            with st.spinner("Đang chuẩn hóa file PDF..." if norm_mode != NORM_OFF else "Đang đọc file PDF..."):
-                pdf_bytes = normalize_pdf_like_chrome(raw_hash, raw_bytes, norm_mode)
-                file_hash = hashlib.md5(pdf_bytes).hexdigest()
-                kinds = inspect_pdf(file_hash, pdf_bytes)
-        except Exception:
-            st.error("Không mở được file. File có thể bị hỏng hoặc có mật khẩu.")
+    # Đọc nhanh số trang & loại trang (1 lần nhờ cache)
+    try:
+        kinds = inspect_pdf(raw_hash, raw_bytes)
+    except Exception:
+        st.error("Không mở được file. File có thể bị hỏng hoặc có mật khẩu.")
+        return
+    total_pages = len(kinds)
+    n_scan = kinds.count(KIND_SCAN)
+    n_scan_text = kinds.count(KIND_SCAN_TEXT)
+
+    tags = [f"**{total_pages}** trang"]
+    if n_scan_text:
+        tags.append(f"{n_scan_text} trang scan có sẵn chữ")
+    if n_scan:
+        tags.append(f"{n_scan} trang ảnh scan")
+    st.caption(f"📄 {uploaded.name} · " + " · ".join(tags))
+
+    engine = st.radio(
+        "Công cụ đọc",
+        [ENGINE_BASIC, ENGINE_AI],
+        horizontal=True,
+        key="excel_engine",
+        help="Dùng Cơ bản cho PDF xuất từ phần mềm. Dùng AI (Gemini) khi PDF là ảnh scan nghiêng, mờ hoặc bị dồn ô.",
+    )
+
+    if engine == ENGINE_AI:
+        if not GEMINI_LIBS:
+            st.error("Chưa cài thư viện `google-genai`. Mở Terminal và chạy:")
+            st.code("python3 -m pip install google-genai")
             return
-        total_pages = len(kinds)
-        n_scan = kinds.count(KIND_SCAN)
-        n_scan_text = kinds.count(KIND_SCAN_TEXT)
+        if not PYMUPDF:
+            st.error("Cần thư viện `pymupdf` để cắt trang PDF thành ảnh.")
+            st.code("python3 -m pip install pymupdf")
+            return
 
-        info = f"File **{uploaded.name}** có **{total_pages}** trang"
-        parts = []
-        if n_scan_text:
-            parts.append(f"{n_scan_text} trang scan đã có sẵn chữ")
-        if n_scan:
-            parts.append(f"{n_scan} trang ảnh scan cần OCR")
-        st.info(info + (": " + ", ".join(parts) if parts else "") + ".")
-        if n_scan and not OCR_READY:
-            st.warning(f"Máy chưa cài OCR ({OCR_MSG}) nên {n_scan} trang ảnh scan sẽ bị trống.")
+        api_key = get_gemini_api_key()
+        if not api_key:
+            with st.expander("🔑 Cấu hình Gemini API Key", expanded=True):
+                st.warning(
+                    "Chưa tìm thấy `GEMINI_API_KEY` trong `st.secrets`. "
+                    "Trên máy local: tạo `.streamlit/secrets.toml` với `GEMINI_API_KEY = \"...\"`. "
+                    "Trên Streamlit Cloud: vào **Settings → Secrets**."
+                )
+                manual_key = st.text_input(
+                    "Hoặc nhập tạm API Key cho phiên này (không lưu lại)",
+                    type="password",
+                    key="ai_temp_key",
+                )
+                if manual_key.strip():
+                    api_key = manual_key.strip()
 
-        with st.form("options"):
-            mode = st.radio(
-                "Kiểu chuyển đổi",
-                [MODE_LAYOUT, MODE_TABLE],
-                help="Bố cục trang: giữ cả tiêu đề, thông tin, bảng, chữ ký đúng vị trí như PDF. "
-                "Chỉ lấy bảng: ra dạng danh sách gọn để lọc, cộng trừ.",
+        c1, c2 = st.columns(2)
+        ai_layout = c1.radio(
+            "Cách xuất Excel",
+            ["Gộp tất cả vào một sheet", "Mỗi trang PDF một sheet"],
+            horizontal=True,
+            key="ai_layout",
+        )
+        number_style = c2.selectbox("Định dạng số", [NUM_VN, NUM_EN, NUM_TEXT], key="ai_num_style")
+
+        with st.expander("⚙️ Tuỳ chọn nâng cao"):
+            page_text = st.text_input("Trang cần lấy (VD: 1-3, 5). Để trống = tất cả", "", key="ai_pages")
+            a1, a2, a3 = st.columns(3)
+            model_name = a1.selectbox("Model Gemini", AI_MODEL_OPTIONS, index=0, key="ai_model")
+            batch_size = a2.slider(
+                "Số trang / lô", 1, 2, 1, key="ai_batch",
+                help="1 trang/lô chính xác nhất cho bảng dày; 2 trang/lô tiết kiệm request trên gói Free.",
             )
-            c1, c2 = st.columns(2)
-            with c1:
-                page_text = st.text_input("Trang cần lấy (VD: 1-3, 5). Để trống = tất cả", "")
-                number_style = st.selectbox("Chuyển chữ số thành số (để tính toán trong Excel)", [NUM_VN, NUM_EN, NUM_TEXT])
-                use_ocr = st.checkbox(
-                    "Dùng OCR cho trang ảnh scan",
-                    value=OCR_READY,
-                    disabled=not OCR_READY,
-                    help="Kết quả OCR có thể sai vài chữ/số, nên dò lại số liệu quan trọng.",
-                )
-                clean_scan = st.checkbox(
-                    "Bỏ lớp chữ sẵn trên trang scan để tự OCR lại",
-                    value=(OCR_READY and norm_mode != NORM_RASTER),
-                    disabled=(not OCR_READY or norm_mode == NORM_RASTER),
-                    help="Bỏ lớp chữ ẩn (thường lộn xộn) của máy scan, làm trắng nền rồi tự nhận dạng lại chữ.",
-                )
-                drop_stamps = st.checkbox(
-                    "Bỏ chữ rác trên con dấu, chữ ký (trang scan)",
-                    value=True,
-                    help="Con dấu đỏ, chữ ký xanh thường bị đọc thành chữ lộn xộn. Tắt nếu tài liệu có chữ in màu cần giữ.",
-                )
-                use_text_strategy = st.checkbox(
-                    "Bảng không có đường kẻ ô", value=False, help="Chỉ bật khi bảng trong PDF không có đường kẻ."
-                )
-            with c2:
-                st.markdown("**Với kiểu bố cục trang**")
-                one_sheet_per_page = st.checkbox("Mỗi trang PDF một sheet", value=True)
-                st.markdown("**Với kiểu chỉ lấy bảng**")
-                layout = st.radio("Cách xuất", ["Gộp tất cả vào một sheet", "Mỗi bảng một sheet"], horizontal=True)
-                first_row_header = st.checkbox("Dòng đầu tiên là tiêu đề cột", value=True)
-                merge_pages = st.checkbox("Nối bảng bị ngắt sang trang sau", value=True)
-            submitted = st.form_submit_button("🚀 Chuyển sang Excel", type="primary", width="stretch")
+            delay_sec = a3.number_input("Nghỉ giữa các lô (giây)", 0.0, 10.0, 1.0, 0.5, key="ai_delay")
 
+        submitted = st.button("🚀 Chuyển sang Excel", type="primary", width="stretch", disabled=not bool(api_key), key="ai_run")
         if submitted:
             try:
                 pages = parse_page_range(page_text, total_pages)
@@ -1997,50 +2007,70 @@ def ui_excel():
                 st.error("Không có trang nào nằm trong phạm vi đã nhập.")
                 return
 
-            use_ocr = bool(use_ocr and OCR_READY)
-            progress = st.progress(0.0, text="Đang bắt đầu...")
+            ai_cache = st.session_state.setdefault("ai_page_cache", {})
+            if ai_cache.get("_file") != raw_hash:
+                ai_cache.clear()
+                ai_cache["_file"] = raw_hash
+            cache_key = (tuple(pages), model_name, batch_size)
 
-            def on_progress(done, total):
-                progress.progress(done / total, text=f"Đã xử lý {done}/{total} trang...")
+            if cache_key in ai_cache:
+                extracted_pages = ai_cache[cache_key]
+            else:
+                client = genai.Client(api_key=api_key)
+                extracted_pages = []
+                total_batches = math.ceil(len(pages) / batch_size)
+                progress = st.progress(0.0, text="Đang chuẩn bị...")
+                status = st.empty()
+                prev_headers = []
+                try:
+                    for b_idx in range(total_batches):
+                        chunk = pages[b_idx * batch_size : (b_idx + 1) * batch_size]
+                        batch_items = [
+                            (p, _render_pdf_page_jpeg(raw_bytes, p, dpi=AI_PDF_DPI))
+                            for p in chunk
+                        ]
+                        labels = ", ".join(str(p) for p in chunk)
+                        status.info(f"Đang gửi AI lô {b_idx + 1}/{total_batches} (trang: {labels})...")
+                        batch_res = extract_table_batch_ai(client, model_name, batch_items, prev_headers=prev_headers)
+                        del batch_items
+                        for entry in batch_res:
+                            if entry.get("headers"):
+                                prev_headers = entry["headers"]
+                            extracted_pages.append(entry)
+                        progress.progress((b_idx + 1) / total_batches, text=f"Đã xong lô {b_idx + 1}/{total_batches}")
+                        if b_idx < total_batches - 1 and delay_sec > 0:
+                            time.sleep(delay_sec)
+                    ai_cache[cache_key] = extracted_pages
+                except Exception as e:
+                    st.error(f"Lỗi khi gọi Gemini API: {e}")
+                    if _is_rate_limit_error(e):
+                        st.caption("Gợi ý: tăng thời gian nghỉ giữa các lô, chọn 2 trang/lô, hoặc chuyển sang model `gemini-2.0-flash`.")
+                    return
+                finally:
+                    status.empty()
 
             try:
-                page_results = process_pages(
-                    pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_stamps, bool(clean_scan and use_ocr), on_progress
-                )
-                progress.progress(1.0, text="Đang tạo file Excel...")
+                excel_bytes, preview_dfs = build_ai_excel(extracted_pages, ai_layout, number_style)
                 base = uploaded.name.rsplit(".", 1)[0]
-                has_content = any(d["words"] for _, d in page_results)
-                if mode == MODE_LAYOUT:
-                    excel = build_layout_excel(page_results, number_style, one_sheet_per_page) if has_content else None
-                    result = {"mode": mode, "excel": excel, "n_tables": sum(len(d["tables"]) for _, d in page_results),
-                              "pages": len(pages)}
-                else:
-                    tables = tables_from_results(page_results, first_row_header)
-                    labeled = merge_continued_tables(tables) if merge_pages else [(str(p), d) for p, d in tables]
-                    excel = build_table_excel(labeled, layout, number_style) if labeled else None
-                    result = {"mode": mode, "excel": excel, "tables": labeled}
-                progress.progress(1.0, text="Xong!")
-                n_ocr = sum(1 for _, d in page_results if d["kind"] != KIND_VECTOR)
-                result.update(name=uploaded.name, file=base + ".xlsx", scanned=n_ocr)
-                st.session_state["result"] = result
+                st.session_state["result"] = {
+                    "engine": ENGINE_AI,
+                    "name": uploaded.name,
+                    "file": base + ".xlsx",
+                    "excel": excel_bytes,
+                    "pages": len(extracted_pages),
+                    "preview_dfs": preview_dfs,
+                }
             except Exception as e:
-                st.error(f"Lỗi khi xuất Excel ({type(e).__name__}): {e}")
+                st.error(f"Lỗi khi tạo file Excel ({type(e).__name__}): {e}")
                 return
 
         result = st.session_state.get("result")
-        if result and result["name"] == uploaded.name:
+        if result and result.get("engine") == ENGINE_AI and result["name"] == uploaded.name:
             if not result["excel"]:
-                st.warning(
-                    "Không lấy được nội dung. Nếu bảng không có đường kẻ ô, hãy bật **Bảng không có đường kẻ ô** rồi thử lại."
-                )
+                st.warning("AI không trích xuất được bảng dữ liệu nào từ các trang đã chọn.")
             else:
-                if result["mode"] == MODE_LAYOUT:
-                    st.success(f"Đã chuyển {result['pages']} trang (tìm thấy {result['n_tables']} bảng), giữ nguyên bố cục.")
-                else:
-                    total_rows = sum(len(d) for _, d in result["tables"])
-                    st.success(f"Đã tìm thấy {len(result['tables'])} bảng, tổng {total_rows} dòng.")
-                if result.get("scanned"):
-                    st.caption("⚠️ Có trang là ảnh scan — chữ được nhận dạng tự động, hãy dò lại các con số quan trọng.")
+                total_rows = sum(len(d) for _, d in result["preview_dfs"])
+                st.success(f"Đã đọc **{result['pages']}** trang bằng Gemini AI, tổng **{total_rows}** dòng dữ liệu.")
                 st.download_button(
                     "⬇️ Tải file Excel (.xlsx)",
                     result["excel"],
@@ -2049,14 +2079,127 @@ def ui_excel():
                     type="primary",
                     width="stretch",
                 )
-                if result["mode"] == MODE_TABLE:
+                if result["preview_dfs"]:
                     st.subheader("Xem trước")
-                    for i, (pages, df) in enumerate(result["tables"], start=1):
-                        with st.expander(f"Bảng {i} — trang {pages} — {len(df)} dòng × {len(df.columns)} cột", expanded=(i == 1)):
+                    for i, (label, df) in enumerate(result["preview_dfs"], start=1):
+                        with st.expander(f"{label} — {len(df)} dòng × {len(df.columns)} cột", expanded=(i == 1)):
                             st.dataframe(df, width="stretch", hide_index=True)
-    else:
-        st.session_state.pop("result", None)
-        st.session_state.pop("page_cache", None)
+        return
+
+    # ---- Chế độ cơ bản: pdfplumber / Tesseract
+    if n_scan and not OCR_READY:
+        st.warning(f"Máy chưa cài OCR ({OCR_MSG}) — nên chuyển sang **✨ AI (Gemini)** để đọc {n_scan} trang ảnh scan.")
+
+    c1, c2 = st.columns(2)
+    mode_short = c1.radio("Kiểu chuyển đổi", ["Giữ bố cục", "Chỉ lấy bảng"], horizontal=True, key="basic_mode")
+    mode = MODE_LAYOUT if mode_short == "Giữ bố cục" else MODE_TABLE
+    number_style = c2.selectbox("Định dạng số", [NUM_VN, NUM_EN, NUM_TEXT], key="basic_num_style")
+
+    norm_options = [NORM_CHROME, NORM_RASTER, NORM_OFF] if PYMUPDF else [NORM_OFF]
+    with st.expander("⚙️ Tuỳ chọn nâng cao"):
+        norm_mode = st.selectbox(
+            "Chuẩn hóa PDF trước khi đọc",
+            norm_options,
+            index=0,
+            key="basic_norm_mode",
+            help="Mặc định chuẩn hóa cấu trúc giống Chrome → In → Lưu PDF. Chọn in phẳng 300 DPI nếu file bị lỗi font.",
+        )
+        if norm_mode == NORM_RASTER and not OCR_READY:
+            st.warning(f"Máy chưa cài OCR ({OCR_MSG}) nên chế độ in phẳng thành ảnh sẽ không đọc được chữ.")
+        page_text = st.text_input("Trang cần lấy (VD: 1-3, 5). Để trống = tất cả", "", key="basic_pages")
+        a1, a2 = st.columns(2)
+        with a1:
+            use_ocr = st.checkbox("Dùng OCR cho trang ảnh scan", value=OCR_READY, disabled=not OCR_READY, key="basic_ocr")
+            clean_scan = st.checkbox(
+                "Bỏ lớp chữ sẵn trên trang scan để tự OCR lại",
+                value=(OCR_READY and norm_mode != NORM_RASTER),
+                disabled=(not OCR_READY or norm_mode == NORM_RASTER),
+                key="basic_clean_scan",
+            )
+            drop_stamps = st.checkbox("Bỏ chữ rác trên con dấu, chữ ký", value=True, key="basic_drop_stamps")
+            use_text_strategy = st.checkbox("Bảng không có đường kẻ ô", value=False, key="basic_text_strat")
+        with a2:
+            one_sheet_per_page = st.checkbox("Mỗi trang PDF một sheet (kiểu bố cục)", value=True, key="basic_one_sheet")
+            layout = st.radio("Cách xuất bảng", ["Gộp tất cả vào một sheet", "Mỗi bảng một sheet"], horizontal=True, key="basic_layout")
+            first_row_header = st.checkbox("Dòng đầu tiên là tiêu đề cột", value=True, key="basic_hdr")
+            merge_pages = st.checkbox("Nối bảng bị ngắt sang trang sau", value=True, key="basic_merge")
+
+    submitted = st.button("🚀 Chuyển sang Excel", type="primary", width="stretch", key="basic_run")
+
+    if submitted:
+        try:
+            pages = parse_page_range(page_text, total_pages)
+        except ValueError:
+            st.error("Phạm vi trang không hợp lệ. Ví dụ đúng: 1-3, 5, 8")
+            return
+        if not pages:
+            st.error("Không có trang nào nằm trong phạm vi đã nhập.")
+            return
+
+        use_ocr = bool(use_ocr and OCR_READY)
+        progress = st.progress(0.0, text="Đang bắt đầu...")
+
+        def on_progress(done, total):
+            progress.progress(done / total, text=f"Đã xử lý {done}/{total} trang...")
+
+        try:
+            if norm_mode != NORM_OFF:
+                progress.progress(0.0, text="Đang chuẩn hóa file PDF...")
+                pdf_bytes = normalize_pdf_like_chrome(raw_hash, raw_bytes, norm_mode)
+                file_hash = hashlib.md5(pdf_bytes).hexdigest()
+            else:
+                pdf_bytes, file_hash = raw_bytes, raw_hash
+
+            page_results = process_pages(
+                pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_stamps, bool(clean_scan and use_ocr), on_progress
+            )
+            progress.progress(1.0, text="Đang tạo file Excel...")
+            base = uploaded.name.rsplit(".", 1)[0]
+            has_content = any(d["words"] for _, d in page_results)
+            if mode == MODE_LAYOUT:
+                excel = build_layout_excel(page_results, number_style, one_sheet_per_page) if has_content else None
+                result = {"mode": mode, "excel": excel, "n_tables": sum(len(d["tables"]) for _, d in page_results),
+                          "pages": len(pages)}
+            else:
+                tables = tables_from_results(page_results, first_row_header)
+                labeled = merge_continued_tables(tables) if merge_pages else [(str(p), d) for p, d in tables]
+                excel = build_table_excel(labeled, layout, number_style) if labeled else None
+                result = {"mode": mode, "excel": excel, "tables": labeled}
+            progress.progress(1.0, text="Xong!")
+            n_ocr = sum(1 for _, d in page_results if d["kind"] != KIND_VECTOR)
+            result.update(engine=ENGINE_BASIC, name=uploaded.name, file=base + ".xlsx", scanned=n_ocr)
+            st.session_state["result"] = result
+        except Exception as e:
+            st.error(f"Lỗi khi xuất Excel ({type(e).__name__}): {e}")
+            return
+
+    result = st.session_state.get("result")
+    if result and result.get("engine", ENGINE_BASIC) == ENGINE_BASIC and result["name"] == uploaded.name:
+        if not result["excel"]:
+            st.warning(
+                "Không lấy được nội dung. Hãy thử bật **✨ AI (Gemini)** hoặc mở **⚙️ Tuỳ chọn nâng cao → Bảng không có đường kẻ ô**."
+            )
+        else:
+            if result["mode"] == MODE_LAYOUT:
+                st.success(f"Đã chuyển {result['pages']} trang (tìm thấy {result['n_tables']} bảng), giữ nguyên bố cục.")
+            else:
+                total_rows = sum(len(d) for _, d in result["tables"])
+                st.success(f"Đã tìm thấy {len(result['tables'])} bảng, tổng {total_rows} dòng.")
+            if result.get("scanned"):
+                st.caption("⚠️ Có trang là ảnh scan — chữ được nhận dạng tự động, hãy dò lại các con số quan trọng.")
+            st.download_button(
+                "⬇️ Tải file Excel (.xlsx)",
+                result["excel"],
+                file_name=result["file"],
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                width="stretch",
+            )
+            if result["mode"] == MODE_TABLE:
+                st.subheader("Xem trước")
+                for i, (pages, df) in enumerate(result["tables"], start=1):
+                    with st.expander(f"Bảng {i} — trang {pages} — {len(df)} dòng × {len(df.columns)} cột", expanded=(i == 1)):
+                        st.dataframe(df, width="stretch", hide_index=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2096,7 +2239,7 @@ def ed_commit(new_bytes, msg):
     st.session_state["ed_msg"] = msg
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
+@st.cache_data(show_spinner=False, max_entries=8)
 def cached_render(doc_hash, page_no, zoom, _b, highlight=None):
     return render_page(_b, page_no, zoom, highlight=highlight)
 
@@ -2260,7 +2403,12 @@ def page_sorter_component():
     folder = os.path.join(tempfile.gettempdir(), "pdf_tools_page_sorter_v1")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "index.html")
-    if not os.path.exists(path) or open(path, encoding="utf-8").read() != SORTER_HTML:
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            current_html = f.read()
+    else:
+        current_html = None
+    if current_html != SORTER_HTML:
         with open(path, "w", encoding="utf-8") as f:
             f.write(SORTER_HTML)
     return components.declare_component("page_sorter", path=folder)
@@ -2269,7 +2417,7 @@ def page_sorter_component():
 PAGE_SORTER = page_sorter_component()
 
 
-@st.cache_data(show_spinner=False, max_entries=8)
+@st.cache_data(show_spinner=False, max_entries=3)
 def thumbnails_dataurl(doc_hash, _b):
     import base64
 
@@ -2397,20 +2545,25 @@ function drawBox(){
   box.style.top=(cy*sh-bh/2)+"px";
 }
 
-let mode=null,startX=0,startY=0,origCx=0,origCy=0,origWf=0;
+let mode=null,startX=0,startY=0,origCx=0,origCy=0,origWf=0,activeEl=null,activePtr=null;
 box.addEventListener("pointerdown",e=>{
   if(e.target===handle)return;
-  mode="drag";startX=e.clientX;startY=e.clientY;origCx=cx;origCy=cy;
-  box.setPointerCapture(e.pointerId);
+  e.preventDefault();
+  mode="drag";activeEl=box;activePtr=e.pointerId;
+  startX=e.clientX;startY=e.clientY;origCx=cx;origCy=cy;
+  try{box.setPointerCapture(e.pointerId);}catch(_){}
 });
 handle.addEventListener("pointerdown",e=>{
+  e.preventDefault();
   e.stopPropagation();
-  mode="resize";startX=e.clientX;startY=e.clientY;origWf=wf;
-  handle.setPointerCapture(e.pointerId);
+  mode="resize";activeEl=handle;activePtr=e.pointerId;
+  startX=e.clientX;startY=e.clientY;origWf=wf;
+  try{handle.setPointerCapture(e.pointerId);}catch(_){}
 });
 window.addEventListener("pointermove",e=>{
   if(!mode)return;
   const sw=bg.clientWidth,sh=bg.clientHeight;
+  if(!sw||!sh)return;
   if(mode==="drag"){
     cx=Math.max(0.02,Math.min(0.98,origCx+(e.clientX-startX)/sw));
     cy=Math.max(0.02,Math.min(0.98,origCy+(e.clientY-startY)/sh));
@@ -2419,7 +2572,14 @@ window.addEventListener("pointermove",e=>{
   }
   drawBox();
 });
-window.addEventListener("pointerup",()=>{mode=null});
+function endPointer(){
+  if(activeEl&&activePtr!==null){
+    try{activeEl.releasePointerCapture(activePtr);}catch(_){}
+  }
+  mode=null;activeEl=null;activePtr=null;
+}
+window.addEventListener("pointerup",endPointer);
+window.addEventListener("pointercancel",endPointer);
 window.addEventListener("resize",()=>{drawBox();fitHeight()});
 
 document.getElementById("center").onclick=()=>{cx=0.5;cy=0.5;drawBox()};
@@ -2434,8 +2594,10 @@ window.addEventListener("message",e=>{
   if(stampImg.src!==a.stamp_src)stampImg.src=a.stamp_src;
   if(a.reset_key!==lastKey){
     lastKey=a.reset_key;
-    bg.src=a.bg_src;
+    cx=0.72;cy=0.80;wf=0.18;
     bg.onload=()=>{drawBox();setTimeout(fitHeight,60)};
+    bg.src=a.bg_src;
+    if(bg.complete&&bg.naturalWidth>0){drawBox();setTimeout(fitHeight,60);}
   }else{
     drawBox();setTimeout(fitHeight,60);
   }
@@ -2448,10 +2610,15 @@ def stamp_placer_component():
     import tempfile
     import streamlit.components.v1 as components
 
-    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_stamp_placer_v1")
+    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_stamp_placer_v2")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "index.html")
-    if not os.path.exists(path) or open(path, encoding="utf-8").read() != STAMP_PLACER_HTML:
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            current_html = f.read()
+    else:
+        current_html = None
+    if current_html != STAMP_PLACER_HTML:
         with open(path, "w", encoding="utf-8") as f:
             f.write(STAMP_PLACER_HTML)
     return components.declare_component("stamp_placer", path=folder)
@@ -2624,7 +2791,11 @@ def ui_merge_split():
     f = st.file_uploader("Chọn file PDF cần tách", type=["pdf"], key="split_up")
     if f:
         b = f.getvalue()
-        n = page_count(b)
+        try:
+            n = page_count(b)
+        except Exception:
+            st.error("Không mở được file PDF này (có thể bị hỏng hoặc có mật khẩu).")
+            return
         mode = st.radio("Cách tách", ["Mỗi trang một file", "Theo nhóm trang"], horizontal=True)
         groups = []
         if mode == "Mỗi trang một file":
@@ -2648,12 +2819,290 @@ def ui_merge_split():
                     z.writestr(f"{base}_trang_{label}.pdf", extract_pages(b, g))
             st.download_button(f"⬇️ Tải {len(groups)} file (nén .zip)", buf.getvalue(), file_name=f"{base}_da_tach.zip",
                                mime="application/zip", type="primary")
+# ============================================================================
+# AI (Gemini API - google-genai) tích hợp cho Tab 1: PDF sang Excel
+# ============================================================================
+try:
+    from google import genai
+    from google.genai import types as genai_types
+    from pydantic import BaseModel, Field
+
+    GEMINI_LIBS = True
+except ImportError:
+    GEMINI_LIBS = False
+
+
+AI_PDF_DPI = 150
+AI_MODEL_OPTIONS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro"]
+
+if GEMINI_LIBS:
+    class TablePageEntry(BaseModel):
+        trang_pdf: int = Field(description="Số thứ tự trang (1-indexed) đúng theo nhãn TRANG <số>.")
+        title_lines: list[str] = Field(
+            default_factory=list,
+            description="Các dòng tiêu đề nằm phía trên bảng (nếu có). Trang nối tiếp không có tiêu đề thì để [].",
+        )
+        headers: list[str] = Field(
+            default_factory=list,
+            description="Tên các cột của bảng theo thứ tự trái sang phải. Nếu trang nối tiếp không lặp lại tiêu đề cột thì để [].",
+        )
+        rows: list[list[str]] = Field(
+            default_factory=list,
+            description="Mảng 2 chiều các dòng dữ liệu trong bảng. Mỗi dòng phải đúng số phần tử bằng số cột.",
+        )
+        footer_lines: list[str] = Field(
+            default_factory=list,
+            description="Ghi chú hoặc chữ ký nằm dưới bảng (nếu có).",
+        )
+
+    class TableBatchSchema(BaseModel):
+        pages: list[TablePageEntry] = Field(default_factory=list)
+
+
+AI_TABLE_PROMPT_BASE = """Bạn là chuyên gia chuyển đổi bảng biểu và báo cáo PDF scan tiếng Việt sang dữ liệu bảng chính xác tuyệt đối.
+Mỗi ảnh bên dưới đều có nhãn `TRANG <số>` ngay phía trước.
+Hãy đọc toàn bộ tiêu đề, tên cột và TẤT CẢ các dòng dữ liệu trong bảng (không bỏ sót dòng đầu, dòng cuối, hay dòng có dấu gạch ngang `-`) rồi trả về JSON đúng theo schema.
+
+Quy tắc bắt buộc:
+1. `trang_pdf`: ghi đúng số trang theo nhãn `TRANG <số>`.
+2. Bỏ qua nhiễu scan, vết bụi, đường kẻ mờ cắt ngang chữ, vệt đen mép giấy và đường kẻ đôi.
+3. Giữ nguyên CHÍNH XÁC từng con số, dấu chấm/phẩy thập phân, số 0 ở đầu (nếu là mã/số giấy tờ), dấu `-` và chính tả tiếng Việt có dấu. KHÔNG tự sửa STT nếu bản gốc bị nhảy số.
+4. Ô trống trên ảnh thì để chuỗi rỗng `""`; ô có dấu `-` thì ghi `"-"`.
+5. Nếu trang có cả tiêu đề nhiều dòng (merged header) thì gộp ngắn gọn thành 1 tên cột rõ nghĩa cho từng cột.
+6. Mỗi dòng trong `rows` phải có ĐÚNG số phần tử bằng số cột của bảng (dồn đúng cột kể cả khi ảnh bị nghiêng)."""
+
+
+def get_gemini_api_key():
+    """Đọc API key từ st.secrets hoặc biến môi trường. Tuyệt đối không hardcode."""
+    try:
+        key = st.secrets.get("GEMINI_API_KEY", "")
+        if key:
+            return str(key).strip()
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def _is_rate_limit_error(exc):
+    msg = str(exc).lower()
+    return any(k in msg for k in ("429", "resource_exhausted", "rate limit", "quota", "too many requests"))
+
+
+def _render_pdf_page_jpeg(pdf_bytes, page_no, dpi=AI_PDF_DPI, quality=85):
+    """Cắt 1 trang PDF thành ảnh JPEG 150 DPI bằng pymupdf và giải phóng ngay."""
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        page = doc[page_no - 1]
+        zoom = dpi / 72.0
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        return pix.tobytes("jpeg", jpg_quality=quality)
+    finally:
+        doc.close()
+
+
+def extract_table_batch_ai(client, model_name, batch_items, prev_headers=None, max_retries=4):
+    """Gửi 1–2 trang ảnh tới Gemini với Structured Outputs + retry khi 429."""
+    prompt = AI_TABLE_PROMPT_BASE
+    if prev_headers:
+        cols_json = json.dumps(prev_headers, ensure_ascii=False)
+        prompt += (
+            f"\n\nNgữ cảnh trang trước: bảng đang có {len(prev_headers)} cột với tiêu đề: {cols_json}. "
+            "Nếu trang này là phần nối tiếp KHÔNG lặp lại dòng tiêu đề cột, hãy giữ `headers: []` và tách MỌI dòng (kể cả dòng đầu tiên) vào `rows` theo đúng thứ tự các cột đó."
+        )
+
+    contents = [prompt]
+    for page_no, jpeg_bytes in batch_items:
+        contents.append(f"TRANG {page_no}:")
+        contents.append(genai_types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"))
+
+    config = genai_types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=TableBatchSchema,
+        temperature=0.0,
+    )
+
+    last_err = None
+    for attempt in range(max_retries + 1):
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+            parsed = getattr(resp, "parsed", None)
+            if parsed is not None:
+                if hasattr(parsed, "model_dump"):
+                    return parsed.model_dump().get("pages", [])
+                if isinstance(parsed, dict):
+                    return parsed.get("pages", [])
+            raw_text = (resp.text or "").strip()
+            if not raw_text:
+                return []
+            data = json.loads(raw_text)
+            if isinstance(data, dict):
+                return data.get("pages", [])
+            return []
+        except Exception as exc:
+            last_err = exc
+            if _is_rate_limit_error(exc) and attempt < max_retries:
+                wait_s = min(30.0, (2 ** (attempt + 1)) + random.uniform(0.3, 1.2))
+                time.sleep(wait_s)
+                continue
+            if attempt < max_retries and any(k in str(exc).lower() for k in ("503", "500", "unavailable", "timeout")):
+                wait_s = min(20.0, (2 ** attempt) + random.uniform(0.2, 0.8))
+                time.sleep(wait_s)
+                continue
+            raise last_err
+    raise last_err
+
+
+def _normalize_row_width(row, width):
+    r = [clean_cell(v) for v in (row or [])]
+    if len(r) < width:
+        r.extend([""] * (width - len(r)))
+    return r[:width]
+
+
+def _write_ai_sheet(ws, title_lines, headers, rows, footer_lines, number_style):
+    thin = Side(style="thin", color="BFBFBF")
+    header_fill = PatternFill("solid", start_color="1F4E78")
+    width = max(
+        [len(headers)] + [len(r) for r in rows] + [1]
+    )
+    cols = unique_columns(headers) if headers else [f"Cột {i}" for i in range(1, width + 1)]
+    if len(cols) < width:
+        cols.extend([f"Cột {i}" for i in range(len(cols) + 1, width + 1)])
+
+    r_cursor = 1
+    for line in title_lines:
+        t = clean_cell(line)
+        if not t:
+            continue
+        cell = ws.cell(row=r_cursor, column=1)
+        set_safe_cell(cell, t)
+        cell.font = Font(bold=True, size=12)
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        if width > 1:
+            ws.merge_cells(start_row=r_cursor, start_column=1, end_row=r_cursor, end_column=width)
+        ws.row_dimensions[r_cursor].height = 22
+        r_cursor += 1
+    if title_lines:
+        r_cursor += 1  # chừa 1 dòng trống giữa tiêu đề và bảng
+
+    header_row_idx = r_cursor
+    for c_idx, col_name in enumerate(cols, start=1):
+        cell = ws.cell(row=header_row_idx, column=c_idx)
+        set_safe_cell(cell, col_name)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = Border(top=thin, bottom=thin, left=thin, right=thin)
+    ws.row_dimensions[header_row_idx].height = 26
+    r_cursor += 1
+
+    norm_rows = []
+    for raw_r in rows:
+        nr = _normalize_row_width(raw_r, len(cols))
+        norm_rows.append(nr)
+        for c_idx, val in enumerate(nr, start=1):
+            cell = ws.cell(row=r_cursor, column=c_idx)
+            num, fmt = parse_number(val, number_style)
+            if num is not None:
+                cell.value = num
+                cell.number_format = fmt
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                set_safe_cell(cell, val)
+                if val in ("-", "–"):
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            cell.border = Border(top=thin, bottom=thin, left=thin, right=thin)
+        r_cursor += 1
+
+    last_data_row = max(header_row_idx, r_cursor - 1)
+    ws.freeze_panes = f"A{header_row_idx + 1}"
+    ws.auto_filter.ref = f"A{header_row_idx}:{get_column_letter(len(cols))}{last_data_row}"
+
+    if footer_lines:
+        r_cursor += 1
+        for line in footer_lines:
+            t = clean_cell(line)
+            if not t:
+                continue
+            cell = ws.cell(row=r_cursor, column=1)
+            set_safe_cell(cell, t)
+            cell.font = Font(italic=True, size=10)
+            if len(cols) > 1:
+                ws.merge_cells(start_row=r_cursor, start_column=1, end_row=r_cursor, end_column=len(cols))
+            r_cursor += 1
+
+    for c_idx, col_name in enumerate(cols, start=1):
+        longest = max([len(str(col_name))] + [len(str(r[c_idx - 1])) for r in norm_rows[:500]])
+        ws.column_dimensions[get_column_letter(c_idx)].width = min(max(longest + 3, 8), 55)
+
+    return pd.DataFrame(norm_rows, columns=cols)
+
+
+def build_ai_excel(extracted_pages, layout, number_style):
+    """Tạo file Excel sạch từ kết quả JSON của Gemini AI."""
+    pages_with_data = [
+        p for p in extracted_pages
+        if isinstance(p, dict) and (p.get("rows") or p.get("headers") or p.get("title_lines"))
+    ]
+    if not pages_with_data:
+        return None, []
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    preview_dfs = []
+
+    if layout == "Mỗi trang PDF một sheet":
+        last_headers = []
+        for idx, p in enumerate(pages_with_data, start=1):
+            pno = p.get("trang_pdf", idx)
+            hdr = p.get("headers") or last_headers
+            if p.get("headers"):
+                last_headers = p["headers"]
+            ws = wb.create_sheet(f"Trang {pno}"[:31])
+            df = _write_ai_sheet(
+                ws,
+                p.get("title_lines") or [],
+                hdr,
+                p.get("rows") or [],
+                p.get("footer_lines") or [],
+                number_style,
+            )
+            preview_dfs.append((f"Trang {pno}", df))
+    else:
+        title_lines = pages_with_data[0].get("title_lines") or []
+        unified_headers = []
+        all_rows = []
+        footer_lines = pages_with_data[-1].get("footer_lines") or []
+        for p in pages_with_data:
+            p_hdr = p.get("headers") or []
+            if p_hdr and not unified_headers:
+                unified_headers = p_hdr
+            for r in (p.get("rows") or []):
+                all_rows.append(r)
+        ws = wb.create_sheet("Du_lieu_PDF")
+        df = _write_ai_sheet(ws, title_lines, unified_headers, all_rows, footer_lines, number_style)
+        preview_dfs.append(("Toàn bộ bảng đã gộp", df))
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue(), preview_dfs
+
+
 # ---------------------------------------------------------------------------
 # Trang chính
 # ---------------------------------------------------------------------------
 st.title("🧰 Công cụ PDF")
 OCR_READY, OCR_MSG = ocr_status()
-tab_excel, tab_edit, tab_merge = tabs_keep(["📊 PDF sang Excel", "✏️ Sửa PDF", "🔗 Ghép / tách file"], "main_tabs")
+tab_excel, tab_edit, tab_merge = tabs_keep(
+    ["📊 PDF sang Excel", "✏️ Sửa PDF", "🔗 Ghép / tách file"],
+    "main_tabs",
+)
 with tab_excel:
     ui_excel()
 with tab_edit:
