@@ -2840,36 +2840,39 @@ if GEMINI_LIBS:
         trang_pdf: int = Field(description="Số thứ tự trang (1-indexed) đúng theo nhãn TRANG <số>.")
         title_lines: list[str] = Field(
             default_factory=list,
-            description="Các dòng tiêu đề nằm phía trên bảng (nếu có). Trang nối tiếp không có tiêu đề thì để [].",
+            description="Các dòng tiêu đề nằm phía trên bảng hoặc đầu văn bản (nếu có). Trang nối tiếp không có tiêu đề thì để [].",
         )
         headers: list[str] = Field(
             default_factory=list,
-            description="Tên các cột của bảng theo thứ tự trái sang phải. Nếu trang nối tiếp không lặp lại tiêu đề cột thì để [].",
+            description="Tên các cột của bảng theo thứ tự trái sang phải. Nếu trang không có bảng hoặc là trang nối tiếp không lặp lại tiêu đề cột thì để [].",
         )
         rows: list[list[str]] = Field(
             default_factory=list,
-            description="Mảng 2 chiều các dòng dữ liệu trong bảng. Mỗi dòng phải đúng số phần tử bằng số cột.",
+            description="Mảng 2 chiều các dòng dữ liệu trong bảng. Mỗi dòng phải đúng số phần tử bằng số cột. Nếu trang không có bảng thì để [].",
+        )
+        text_lines: list[str] = Field(
+            default_factory=list,
+            description="Nếu trang KHÔNG có bảng (công văn, hợp đồng, văn bản chữ thuần, biểu mẫu...), ghi sạch từng dòng chữ từ trên xuống dưới vào đây. Nếu trang đã có bảng thì để [] (chỉ ghi phần chữ ngoài bảng quan trọng nếu có).",
         )
         footer_lines: list[str] = Field(
             default_factory=list,
-            description="Ghi chú hoặc chữ ký nằm dưới bảng (nếu có).",
+            description="Ghi chú hoặc chữ ký nằm dưới bảng/văn bản (nếu có).",
         )
 
     class TableBatchSchema(BaseModel):
         pages: list[TablePageEntry] = Field(default_factory=list)
 
 
-AI_TABLE_PROMPT_BASE = """Bạn là chuyên gia chuyển đổi bảng biểu và báo cáo PDF scan tiếng Việt sang dữ liệu bảng chính xác tuyệt đối.
+AI_TABLE_PROMPT_BASE = """Bạn là chuyên gia chuyển đổi tài liệu PDF scan tiếng Việt (cả bảng biểu lẫn văn bản/công văn/biểu mẫu) sang dữ liệu sạch, chính xác tuyệt đối.
 Mỗi ảnh bên dưới đều có nhãn `TRANG <số>` ngay phía trước.
-Hãy đọc toàn bộ tiêu đề, tên cột và TẤT CẢ các dòng dữ liệu trong bảng (không bỏ sót dòng đầu, dòng cuối, hay dòng có dấu gạch ngang `-`) rồi trả về JSON đúng theo schema.
+Hãy đọc toàn bộ nội dung trên từng trang rồi trả về JSON đúng theo schema.
 
 Quy tắc bắt buộc:
 1. `trang_pdf`: ghi đúng số trang theo nhãn `TRANG <số>`.
 2. Bỏ qua nhiễu scan, vết bụi, đường kẻ mờ cắt ngang chữ, vệt đen mép giấy và đường kẻ đôi.
 3. Giữ nguyên CHÍNH XÁC từng con số, dấu chấm/phẩy thập phân, số 0 ở đầu (nếu là mã/số giấy tờ), dấu `-` và chính tả tiếng Việt có dấu. KHÔNG tự sửa STT nếu bản gốc bị nhảy số.
-4. Ô trống trên ảnh thì để chuỗi rỗng `""`; ô có dấu `-` thì ghi `"-"`.
-5. Nếu trang có cả tiêu đề nhiều dòng (merged header) thì gộp ngắn gọn thành 1 tên cột rõ nghĩa cho từng cột.
-6. Mỗi dòng trong `rows` phải có ĐÚNG số phần tử bằng số cột của bảng (dồn đúng cột kể cả khi ảnh bị nghiêng)."""
+4. Nếu trang **CÓ BẢNG**: điền `title_lines`, `headers`, `rows` (không bỏ sót dòng đầu, dòng cuối, ô trống để `""`, ô `-` để `"-"`, gộp tiêu đề nhiều tầng ngắn gọn, mỗi dòng đúng số cột của bảng), `footer_lines`.
+5. Nếu trang **KHÔNG CÓ BẢNG** (công văn, hợp đồng, văn bản chữ thuần, ghi chú...): để `headers: []`, `rows: []` và đọc sạch toàn bộ chữ từ trên xuống dưới theo từng dòng vào `text_lines` (và `title_lines` / `footer_lines` nếu rõ ràng)."""
 
 
 def get_gemini_api_key():
@@ -2963,7 +2966,47 @@ def _normalize_row_width(row, width):
     return r[:width]
 
 
-def _write_ai_sheet(ws, title_lines, headers, rows, footer_lines, number_style):
+def _write_ai_sheet(ws, title_lines, headers, rows, text_lines, footer_lines, number_style):
+    has_table = bool(headers or rows)
+    clean_text_lines = [clean_cell(x) for x in (text_lines or []) if clean_cell(x)]
+
+    # Trang không có bảng: đổ sạch từng dòng chữ vào Excel (không tạo header giả "Cột 1")
+    if not has_table:
+        r_cursor = 1
+        out_lines = []
+        for line in (title_lines or []):
+            t = clean_cell(line)
+            if not t:
+                continue
+            cell = ws.cell(row=r_cursor, column=1)
+            set_safe_cell(cell, t)
+            cell.font = Font(bold=True, size=12)
+            cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            out_lines.append(t)
+            r_cursor += 1
+        if title_lines and clean_text_lines:
+            r_cursor += 1
+        for t in clean_text_lines:
+            cell = ws.cell(row=r_cursor, column=1)
+            set_safe_cell(cell, t)
+            cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+            out_lines.append(t)
+            r_cursor += 1
+        if footer_lines:
+            r_cursor += 1
+            for line in footer_lines:
+                t = clean_cell(line)
+                if not t:
+                    continue
+                cell = ws.cell(row=r_cursor, column=1)
+                set_safe_cell(cell, t)
+                cell.font = Font(italic=True, size=10)
+                cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                out_lines.append(t)
+                r_cursor += 1
+        ws.column_dimensions["A"].width = 100
+        return pd.DataFrame({"Nội dung": out_lines})
+
     thin = Side(style="thin", color="BFBFBF")
     header_fill = PatternFill("solid", start_color="1F4E78")
     width = max(
@@ -2974,7 +3017,7 @@ def _write_ai_sheet(ws, title_lines, headers, rows, footer_lines, number_style):
         cols.extend([f"Cột {i}" for i in range(len(cols) + 1, width + 1)])
 
     r_cursor = 1
-    for line in title_lines:
+    for line in (title_lines or []):
         t = clean_cell(line)
         if not t:
             continue
@@ -3024,6 +3067,16 @@ def _write_ai_sheet(ws, title_lines, headers, rows, footer_lines, number_style):
     ws.freeze_panes = f"A{header_row_idx + 1}"
     ws.auto_filter.ref = f"A{header_row_idx}:{get_column_letter(len(cols))}{last_data_row}"
 
+    if clean_text_lines:
+        r_cursor += 1
+        for t in clean_text_lines:
+            cell = ws.cell(row=r_cursor, column=1)
+            set_safe_cell(cell, t)
+            cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+            if len(cols) > 1:
+                ws.merge_cells(start_row=r_cursor, start_column=1, end_row=r_cursor, end_column=len(cols))
+            r_cursor += 1
+
     if footer_lines:
         r_cursor += 1
         for line in footer_lines:
@@ -3045,10 +3098,12 @@ def _write_ai_sheet(ws, title_lines, headers, rows, footer_lines, number_style):
 
 
 def build_ai_excel(extracted_pages, layout, number_style):
-    """Tạo file Excel sạch từ kết quả JSON của Gemini AI."""
+    """Tạo file Excel sạch từ kết quả JSON của Gemini AI (hỗ trợ cả bảng lẫn văn bản thường)."""
     pages_with_data = [
         p for p in extracted_pages
-        if isinstance(p, dict) and (p.get("rows") or p.get("headers") or p.get("title_lines"))
+        if isinstance(p, dict) and (
+            p.get("rows") or p.get("headers") or p.get("title_lines") or p.get("text_lines")
+        )
     ]
     if not pages_with_data:
         return None, []
@@ -3061,7 +3116,8 @@ def build_ai_excel(extracted_pages, layout, number_style):
         last_headers = []
         for idx, p in enumerate(pages_with_data, start=1):
             pno = p.get("trang_pdf", idx)
-            hdr = p.get("headers") or last_headers
+            has_table = bool(p.get("headers") or p.get("rows"))
+            hdr = p.get("headers") or (last_headers if has_table else [])
             if p.get("headers"):
                 last_headers = p["headers"]
             ws = wb.create_sheet(f"Trang {pno}"[:31])
@@ -3070,24 +3126,45 @@ def build_ai_excel(extracted_pages, layout, number_style):
                 p.get("title_lines") or [],
                 hdr,
                 p.get("rows") or [],
+                p.get("text_lines") or [],
                 p.get("footer_lines") or [],
                 number_style,
             )
             preview_dfs.append((f"Trang {pno}", df))
     else:
-        title_lines = pages_with_data[0].get("title_lines") or []
-        unified_headers = []
-        all_rows = []
-        footer_lines = pages_with_data[-1].get("footer_lines") or []
-        for p in pages_with_data:
-            p_hdr = p.get("headers") or []
-            if p_hdr and not unified_headers:
-                unified_headers = p_hdr
-            for r in (p.get("rows") or []):
-                all_rows.append(r)
-        ws = wb.create_sheet("Du_lieu_PDF")
-        df = _write_ai_sheet(ws, title_lines, unified_headers, all_rows, footer_lines, number_style)
-        preview_dfs.append(("Toàn bộ bảng đã gộp", df))
+        has_any_table = any(p.get("headers") or p.get("rows") for p in pages_with_data)
+        if not has_any_table:
+            all_titles = []
+            all_text = []
+            for idx, p in enumerate(pages_with_data, start=1):
+                if len(pages_with_data) > 1:
+                    all_text.append(f"--- Trang {p.get('trang_pdf', idx)} ---")
+                all_text.extend(p.get("title_lines") or [])
+                all_text.extend(p.get("text_lines") or [])
+                all_text.extend(p.get("footer_lines") or [])
+            ws = wb.create_sheet("Du_lieu_PDF")
+            df = _write_ai_sheet(ws, all_titles, [], [], all_text, [], number_style)
+            preview_dfs.append(("Toàn bộ nội dung", df))
+        else:
+            title_lines = pages_with_data[0].get("title_lines") or []
+            unified_headers = []
+            all_rows = []
+            extra_text = []
+            footer_lines = pages_with_data[-1].get("footer_lines") or []
+            for idx, p in enumerate(pages_with_data, start=1):
+                p_hdr = p.get("headers") or []
+                if p_hdr and not unified_headers:
+                    unified_headers = p_hdr
+                if p.get("rows"):
+                    all_rows.extend(p["rows"])
+                if p.get("text_lines"):
+                    if not (p.get("headers") or p.get("rows")):
+                        extra_text.append(f"--- Trang {p.get('trang_pdf', idx)} ---")
+                        extra_text.extend(p.get("title_lines") or [])
+                    extra_text.extend(p["text_lines"])
+            ws = wb.create_sheet("Du_lieu_PDF")
+            df = _write_ai_sheet(ws, title_lines, unified_headers, all_rows, extra_text, footer_lines, number_style)
+            preview_dfs.append(("Toàn bộ dữ liệu đã gộp", df))
 
     buf = io.BytesIO()
     wb.save(buf)
