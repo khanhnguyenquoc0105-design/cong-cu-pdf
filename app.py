@@ -2044,7 +2044,7 @@ def ui_excel():
                 except Exception as e:
                     st.error(f"Lỗi khi gọi Gemini API: {e}")
                     if _is_rate_limit_error(e):
-                        st.caption("Gợi ý: tăng thời gian nghỉ giữa các lô, chọn 2 trang/lô, hoặc chuyển sang model `gemini-2.0-flash`.")
+                        st.caption("Gợi ý: tăng thời gian nghỉ giữa các lô hoặc chọn 2 trang/lô.")
                     return
                 finally:
                     status.empty()
@@ -2833,7 +2833,7 @@ except ImportError:
 
 
 AI_PDF_DPI = 150
-AI_MODEL_OPTIONS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro"]
+AI_MODEL_OPTIONS = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"]
 
 if GEMINI_LIBS:
     class TablePageEntry(BaseModel):
