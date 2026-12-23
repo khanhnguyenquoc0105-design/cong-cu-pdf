@@ -2244,10 +2244,15 @@ def cached_render(doc_hash, page_no, zoom, _b, highlight=None):
     return render_page(_b, page_no, zoom, highlight=highlight)
 
 
-def clicked_point(img, key, b, page_no):
+def clicked_point(img, key, b, page_no, width=None):
     """Hiện ảnh trang cho bấm. Trả về (tọa độ hiển thị, tọa độ gốc) của LẦN BẤM MỚI, không thì None."""
     ed = ed_state()
-    value = streamlit_image_coordinates(img, key=key, width="stretch", cursor="crosshair")
+    kwargs = {"key": key, "cursor": "crosshair"}
+    if width is not None:
+        kwargs["width"] = int(width)
+    else:
+        kwargs["width"] = "stretch"
+    value = streamlit_image_coordinates(img, **kwargs)
     if not value or "x" not in value:
         return None
     stamp = (key, value.get("unix_time"))
@@ -2257,14 +2262,15 @@ def clicked_point(img, key, b, page_no):
     return displayed_to_pdf(b, page_no, value["x"], value["y"], value["width"], value["height"])
 
 
-def ui_edit_text(b, page_no, zoom, doc_hash):
+def ui_edit_text(b, page_no, zoom, doc_hash, disp_w=None):
     ed = ed_state()
     st.caption("Bấm vào dòng chữ cần sửa trên trang. Chữ mới sẽ được viết đúng chỗ, cùng cỡ, cùng kiểu chữ, cùng màu.")
-    left, right = st.columns([3, 2])
+    col_ratio = [4, 2] if (disp_w or 0) >= 850 else [3, 2]
+    left, right = st.columns(col_ratio)
     target = ed["target"] if ed["target"] and ed["target"]["page"] == page_no else None
     with left:
         img = cached_render(doc_hash, page_no, zoom, b, tuple(target["bbox"]) if target else None)
-        pt = clicked_point(img, f"txt_{page_no}_{ed['ver']}", b, page_no)
+        pt = clicked_point(img, f"txt_{page_no}_{ed['ver']}_{disp_w or 'auto'}", b, page_no, width=disp_w)
         if pt:
             _, (rx, ry) = pt
             with st.spinner("Đang tìm chữ..."):
@@ -2507,9 +2513,10 @@ body{margin:0;font-family:"Source Sans Pro",-apple-system,sans-serif;color:#3133
 button{border:1px solid #d0d3da;background:#fff;border-radius:8px;padding:6px 14px;cursor:pointer;font-size:14px}
 button.primary{background:#ff4b4b;border-color:#ff4b4b;color:#fff;font-weight:600}
 .info{font-size:13px;color:#6b6f7b}
+.viewport{width:100%;overflow:auto;padding-bottom:6px}
 .stage{position:relative;display:inline-block;border:1px solid #d0d3da;border-radius:6px;overflow:hidden;
-  box-shadow:0 1px 4px rgba(0,0,0,.12);user-select:none;touch-action:none;max-width:100%}
-.stage img.bg{display:block;max-width:100%;height:auto;pointer-events:none}
+  box-shadow:0 1px 4px rgba(0,0,0,.12);user-select:none;touch-action:none}
+.stage img.bg{display:block;height:auto;pointer-events:none}
 .box{position:absolute;cursor:move;outline:1.5px dashed #ff4b4b;box-sizing:border-box}
 .box img{display:block;width:100%;height:100%;pointer-events:none}
 .handle{position:absolute;right:-7px;bottom:-7px;width:14px;height:14px;background:#ff4b4b;
@@ -2520,13 +2527,13 @@ button.primary{background:#ff4b4b;border-color:#ff4b4b;color:#fff;font-weight:60
   <button id="center">↺ Về giữa trang</button>
   <span class="info">Kéo hình để di chuyển · kéo chấm đỏ ở góc để đổi cỡ</span>
 </div>
-<div class="stage" id="stage">
+<div class="viewport"><div class="stage" id="stage">
   <img class="bg" id="bg">
   <div class="box" id="box">
     <img id="stamp">
     <div class="handle" id="handle"></div>
   </div>
-</div>
+</div></div>
 <script>
 function send(type,data){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data||{}),"*")}
 let pageW=595,pageH=842,ratio=0.5,cx=0.72,cy=0.80,wf=0.18,lastKey=null;
@@ -2591,15 +2598,17 @@ window.addEventListener("message",e=>{
   const d=e.data;if(!d||d.type!=="streamlit:render")return;
   const a=d.args;
   pageW=a.page_w;pageH=a.page_h;ratio=a.ratio;
+  if(a.disp_w){bg.style.width=a.disp_w+"px";bg.style.maxWidth="none";bg.style.height="auto";}
   if(stampImg.src!==a.stamp_src)stampImg.src=a.stamp_src;
+  const syncLayout=()=>{requestAnimationFrame(()=>{drawBox();fitHeight();});};
   if(a.reset_key!==lastKey){
     lastKey=a.reset_key;
     cx=0.72;cy=0.80;wf=0.18;
-    bg.onload=()=>{drawBox();setTimeout(fitHeight,60)};
+    bg.onload=syncLayout;
     bg.src=a.bg_src;
-    if(bg.complete&&bg.naturalWidth>0){drawBox();setTimeout(fitHeight,60);}
+    if(bg.complete&&bg.naturalWidth>0)syncLayout();
   }else{
-    drawBox();setTimeout(fitHeight,60);
+    syncLayout();
   }
 });
 send("streamlit:componentReady",{apiVersion:1});
@@ -2610,7 +2619,7 @@ def stamp_placer_component():
     import tempfile
     import streamlit.components.v1 as components
 
-    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_stamp_placer_v2")
+    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_stamp_placer_v4")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "index.html")
     if os.path.exists(path):
@@ -2626,7 +2635,7 @@ def stamp_placer_component():
 
 STAMP_PLACER = stamp_placer_component()
 
-def ui_stamp(b, page_no, zoom, doc_hash, n):
+def ui_stamp(b, page_no, zoom, doc_hash, n, disp_w=None):
     ed = ed_state()
     left, right = st.columns([3, 2])
     with right:
@@ -2694,6 +2703,7 @@ def ui_stamp(b, page_no, zoom, doc_hash, n):
             page_w=pw,
             page_h=ph,
             ratio=ratio,
+            disp_w=disp_w,
             reset_key=f"{doc_hash}_{page_no}_{ed['ver']}",
             key=f"placer_{doc_hash}_{page_no}_{ed['ver']}",
             default=None,
@@ -2729,7 +2739,10 @@ def ui_edit():
 
     c1, c2, c3, c4 = st.columns([2, 2, 2, 3])
     page_no = c1.number_input(f"Trang (1–{n})", 1, n, min(st.session_state.get("ed_page", 1), n), key="ed_page")
-    zoom = {"Nhỏ": 1.0, "Vừa": 1.4, "To": 2.0}[c2.select_slider("Cỡ hiển thị", ["Nhỏ", "Vừa", "To"], "Vừa")]
+    scale_pct = c2.slider("Cỡ hiển thị (%)", 50, 200, 100, 10, key="ed_zoom_pct")
+    disp_w = int(round(640 * scale_pct / 100))
+    # Gom mức render để tiết kiệm RAM cache trên Cloud mà vẫn rõ nét khi phóng to
+    zoom = 1.0 if scale_pct <= 80 else (1.4 if scale_pct <= 130 else 2.0)
     if c3.button("↩️ Hoàn tác", disabled=not ed["history"], width="stretch"):
         ed["bytes"] = ed["history"].pop()
         ed["target"], ed["stamp_pos"] = None, None
@@ -2745,11 +2758,11 @@ def ui_edit():
 
     t1, t2, t3 = tabs_keep(["✏️ Sửa chữ", "📄 Trang (xoay, xoá, sắp xếp, tách)", "🖋️ Chữ ký & con dấu"], "ed_tabs")
     with t1:
-        ui_edit_text(b, page_no, zoom, doc_hash)
+        ui_edit_text(b, page_no, zoom, doc_hash, disp_w=disp_w)
     with t2:
         ui_pages(b, n, doc_hash)
     with t3:
-        ui_stamp(b, page_no, zoom, doc_hash, n)
+        ui_stamp(b, page_no, zoom, doc_hash, n, disp_w=disp_w)
 def ui_merge_split():
     if not PYMUPDF:
         st.error("Cần cài thêm thư viện. Mở Terminal và chạy:")
