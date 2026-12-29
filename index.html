@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="vi"><meta charset="utf-8">
+<style>
+body{margin:0;font:14px system-ui;color:var(--text,#333)}
+textarea,button{font:inherit;color:inherit;background:transparent;border:1px solid #9099a6;border-radius:7px;padding:7px}
+textarea{display:block;box-sizing:border-box;width:100%;margin:4px 0;resize:vertical}
+button{cursor:pointer}
+#apply{background:#d92d41;border-color:#d92d41;color:white;font-weight:600}
+nav{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:8px 0}
+#page{position:relative;max-width:100%;user-select:none;cursor:crosshair;overflow:hidden}
+#bg{display:block;width:100%;pointer-events:none}
+#ink{position:absolute;outline:1px dashed #0879db;outline-offset:2px;cursor:grab;touch-action:none}
+#ink:focus{outline:2px solid #0879db}
+#ink:active{cursor:grabbing}
+#ink img{display:block;width:100%;height:100%;pointer-events:none}
+#error{color:#dc4444}
+</style>
+<label for="content">Nội dung mới</label>
+<textarea id="content" rows="2" placeholder="Để trống để xoá chữ"></textarea>
+<nav><button id="apply">Áp dụng</button><button id="reset">Về vị trí gốc</button><output id="status"></output></nav>
+<div id="error" role="alert"></div>
+<div id="page"><img id="bg" alt="" draggable="false">
+<div id="ink" tabindex="0" role="button" aria-label="Kéo chữ hoặc dùng phím mũi tên"><img alt=""></div></div>
+<script>
+const el=id=>document.getElementById(id);
+const page=el('page'), ink=el('ink'), input=el('content');
+let model, dx=0, dy=0, drag, timer, sequence=0;
+function send(type, data){
+  parent.postMessage({isStreamlitMessage:true,type:'streamlit:'+type,...data},'*');
+}
+function report(action, extra={}){
+  clearTimeout(timer);
+  send('setComponentValue',{dataType:'json',value:{
+    action,text:input.value,dx,dy,seq:++sequence,...extra
+  }});
+}
+function place(x,y){
+  const m=model;
+  if(!m.ink) return;
+  dx=Math.max(-m.x,Math.min(m.width-m.w-m.x,x));
+  dy=Math.max(-m.y,Math.min(m.height-m.h-m.y,y));
+  Object.assign(ink.style,{left:100*(m.x+dx)/m.width+'%',top:100*(m.y+dy)/m.height+'%',
+    width:100*m.w/m.width+'%',height:100*m.h/m.height+'%'});
+  el('status').textContent='ΔX '+dx.toFixed(2)+' pt · ΔY '+dy.toFixed(2)+' pt';
+}
+window.addEventListener('message',e=>{
+  if(e.source!==parent || e.data?.type!=='streamlit:render')return;
+  const a=e.data.args;
+  document.body.style.setProperty('--text',e.data.theme?.textColor||'#333');
+  if(!model){
+    input.value=a.text;
+    dx=a.dx;dy=a.dy;sequence=a.seq;
+  }else if(a.text!==input.value || a.seq<sequence)return;
+  model=a.layers;
+  el('error').textContent=a.error;
+  page.style.width=a.display+'px';
+  if(el('bg').src!==model.background)el('bg').src=model.background;
+  ink.hidden=!model.ink;
+  el('reset').disabled=!model.ink;
+  el('status').textContent='';
+  if(model.ink){
+    ink.firstElementChild.src=model.ink;
+    place(dx,dy);
+  }
+});
+input.oninput=()=>{
+  clearTimeout(timer);
+  el('status').textContent='Đang cập nhật…';
+  timer=setTimeout(()=>report('preview'),180);
+};
+ink.onpointerdown=e=>{
+  if(e.button!==0||drag)return;
+  e.preventDefault();
+  ink.focus({preventScroll:true});
+  ink.setPointerCapture(e.pointerId);
+  drag={id:e.pointerId,x:e.clientX,y:e.clientY,dx,dy};
+};
+ink.onpointermove=e=>{
+  if(drag?.id!==e.pointerId)return;
+  const r=page.getBoundingClientRect();
+  place(drag.dx+(e.clientX-drag.x)*model.width/r.width,
+        drag.dy+(e.clientY-drag.y)*model.height/r.height);
+};
+ink.onlostpointercapture=()=>{drag=null};
+ink.onkeydown=e=>{
+  const dir={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+  if(!dir||drag)return;
+  e.preventDefault();
+  const step=e.shiftKey?5:e.altKey?0.1:1;
+  place(dx+step*dir[0],dy+step*dir[1]);
+};
+el('reset').onclick=()=>{place(0,0);ink.focus({preventScroll:true})};
+el('apply').onclick=()=>report('apply');
+page.onclick=e=>{
+  if(e.target!==page)return;
+  const r=page.getBoundingClientRect();
+  report('select',{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height});
+};
+new ResizeObserver(()=>send('setFrameHeight',{height:document.body.offsetHeight+4})).observe(document.body);
+send('componentReady',{apiVersion:1});
+</script></html>

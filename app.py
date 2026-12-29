@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import json
@@ -12,10 +13,12 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
+from digit_store import DIGITS, match_digits
 import pandas as pd
 import pdfplumber
 import pypdfium2 as pdfium
 import streamlit as st
+import streamlit.components.v1 as st_components
 from openpyxl import Workbook
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
@@ -102,6 +105,8 @@ def parse_number(text, number_style):
     if not s or len(s) > 20:
         return None, None
     if s.startswith("(") and s.endswith(")"):
+        if re.fullmatch(r"\(\d{1,2}\)", s):
+            return None, None  # số thứ tự cột kiểu (1), (2)... -> giữ dạng chữ, không phải số âm
         s = "-" + s[1:-1]
     body = s.lstrip("-")
     if len(body) > 1 and body[0] == "0" and body[1].isdigit():
@@ -143,19 +148,19 @@ def is_white(color):
 
 
 def visible_edges(page):
-    """Chỉ lấy đường kẻ NHÌN THẤY được (bỏ khung nền trắng, viền ẩn)."""
+    """Chỉ lấy đường kẻ NHÌN THẤY được (bỏ khung nền trắng, viền ẩn và các chấm/ô siêu nhỏ như mã QR < 3pt)."""
     edges = []
     for e in page.edges:
+        if max(e.get("width", 0), e.get("height", 0)) < 3:
+            continue
         kind = e.get("object_type")
         if kind == "line":
             if not is_white(e.get("stroking_color")):
                 edges.append(e)
         elif kind == "rect_edge":
             stroked = e.get("stroke") and not is_white(e.get("stroking_color"))
-            thin_fill = e.get("fill") and not is_white(e.get("non_stroking_color")) and (
-                min(e.get("width", 99), e.get("height", 99)) < 2.5
-            )
-            if stroked or thin_fill:
+            filled = e.get("fill") and not is_white(e.get("non_stroking_color"))
+            if stroked or filled:
                 edges.append(e)
     return edges
 
@@ -401,6 +406,152 @@ def _long_runs(binary, min_len):
     return mask, segs
 
 
+# ---- Ảnh CHỤP bằng điện thoại: ánh sáng không đều, giấy bị phối cảnh (hình thang) chứ không chỉ nghiêng ----
+def flatten_lighting(gray):
+    """Chia ảnh cho độ sáng nền giấy tại chỗ -> nền trắng đều dù ảnh chụp thiếu sáng, có bóng."""
+    size = (max(1, gray.shape[1] // 8), max(1, gray.shape[0] // 8))
+    small = np.array(Image.fromarray(gray).resize(size, Image.BOX))
+    # lề trắng tinh bao quanh ảnh chụp không phải nền giấy: bỏ qua, nếu không mép ảnh sẽ bị tối đen
+    inside = np.array(Image.fromarray(((small < 250) * 255).astype(np.uint8)).filter(ImageFilter.MinFilter(5))) > 0
+    bg = Image.fromarray(np.where(inside, small, 0).astype(np.uint8)).filter(ImageFilter.MaxFilter(9))
+    known = Image.fromarray(((np.array(bg) > 0) * 255).astype(np.uint8))
+    blur = ImageFilter.GaussianBlur(6)
+    weight = np.array(known.filter(blur), np.float32) / 255.0
+    bg = np.where(weight > 0.02, np.array(bg.filter(blur), np.float32) / np.maximum(weight, 0.02), 255.0)
+    bg = np.array(Image.fromarray(bg.astype(np.float32)).resize((gray.shape[1], gray.shape[0]), Image.BILINEAR), np.float32)
+    return np.clip(gray.astype(np.float32) * 255.0 / np.maximum(bg, 20), 0, 255).astype(np.uint8)
+
+
+def uneven_lighting(gray):
+    """Ảnh chụp: nền giấy tối hoặc chỗ sáng chỗ tối. Bản scan phẳng có nền gần như một màu."""
+    small = np.array(Image.fromarray(gray).resize((60, 80), Image.BOX).filter(ImageFilter.MaxFilter(3)), np.float32)
+    lo, mid, hi = np.percentile(small, (10, 50, 90))
+    return bool(hi - lo > 40 or mid < 170)
+
+
+def remove_streaks(gray):
+    """Xoá vệt mảnh do bụi trên kính máy scan: nằm ngang/dọc thẳng tắp và chạy suốt từ mép này sang mép kia trang
+    (đường kẻ bảng thì không chạm mép giấy)."""
+    out = gray.copy()
+    for img in (out, out.T):
+        ink = img < 160
+        h, w = ink.shape
+        thick = max(2, round(h / 3509 * 4))
+        # điểm mực thuộc nét mảnh theo chiều đứng: phía trên và dưới cách `thick` điểm đều trắng
+        up, down = np.zeros_like(ink), np.zeros_like(ink)
+        up[thick:], down[:-thick] = ink[:-thick], ink[thick:]
+        thin = ink & ~up & ~down
+        step = max(w // 60, 1)
+        n = w // step
+        bins = thin[:, :n * step].reshape(h, n, step).any(axis=2)
+        near = bins.copy()
+        near[1:] |= bins[:-1]
+        near[:-1] |= bins[1:]
+        rows = np.nonzero((near.mean(axis=1) > 0.6) & near[:, :3].any(axis=1) & near[:, -4:].any(axis=1))[0]
+        for r in rows:
+            a, b = max(0, r - 1), min(h, r + 2)
+            img[a:b][thin[a:b]] = 255
+    return out
+
+
+def trace_lines(binary, min_run, min_len):
+    """Dò đường kẻ gần ngang, kể cả khi nghiêng vài độ hoặc hơi cong (nối các đoạn bậc thang liền nhau).
+    Trả về [(x đầu, x cuối, y giữa, độ dốc, các đoạn mực)] theo pixel, x/y giữa tính trên đường thẳng khớp nhất."""
+    bridged = binary | (np.roll(binary, 1, axis=1) & np.roll(binary, -1, axis=1))
+    h, w = bridged.shape
+    padded = np.zeros((h, w + 2), np.int8)
+    padded[:, 1:-1] = bridged
+    d = np.diff(padded, axis=1)
+    rows, starts = np.nonzero(d == 1)
+    ends = np.nonzero(d == -1)[1]
+    keep = ends - starts >= min_run
+    runs = list(zip(rows[keep].tolist(), starts[keep].tolist(), ends[keep].tolist()))
+    parent = list(range(len(runs)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    first = 0
+    for i, (r, a, b) in enumerate(runs):
+        while runs[first][0] < r - 2:
+            first += 1
+        for j in range(first, i):
+            if runs[j][1] <= b + 8 and a <= runs[j][2] + 8:
+                parent[root(i)] = root(j)
+    groups = {}
+    for i, run in enumerate(runs):
+        groups.setdefault(root(i), []).append(run)
+    out = []
+    for g in groups.values():
+        arr = np.array(g, float)
+        x0, x1 = arr[:, 1].min(), arr[:, 2].max()
+        if x1 - x0 < min_len:
+            continue
+        xm, wt = (arr[:, 1] + arr[:, 2]) / 2, arr[:, 2] - arr[:, 1]
+        mx, my = np.average(xm, weights=wt), np.average(arr[:, 0], weights=wt)
+        var = np.average((xm - mx) ** 2, weights=wt)
+        slope = float(np.average((xm - mx) * (arr[:, 0] - my), weights=wt) / var) if var > (0.05 * (x1 - x0)) ** 2 else 0.0
+        if abs(slope) > 0.15 or np.abs(arr[:, 0] - my - slope * (xm - mx)).max() > 12:
+            continue
+        out.append((x0, x1, my + slope * ((x0 + x1) / 2 - mx), slope, g))
+    return out
+
+
+def _vanishing(lines, cx, cy, size):
+    """Từ các đường (đáng lẽ song song) -> (s, w): hướng tại (x, y) là s - w*y + ..., bình phương tối thiểu có loại nhiễu."""
+    m = np.array([l[3] for l in lines])
+    mx = np.array([(l[0] + l[1]) / 2 for l in lines]) - cx
+    my = np.array([l[2] for l in lines]) - cy
+    wt = np.array([l[1] - l[0] for l in lines])
+    a = np.stack([np.ones_like(m), (m * mx - my) / size], axis=1)
+    sol = np.array([np.median(m), 0.0])
+    for limit in (0.03, 0.012, 0.008):
+        ok = np.abs(a @ sol - m) <= limit
+        if ok.sum() < 2:
+            break
+        k = wt[ok] / wt[ok].sum()
+        ata = (a[ok] * k[:, None]).T @ a[ok] + np.diag([0.0, 1e-3])
+        sol = np.linalg.solve(ata, (a[ok] * k[:, None]).T @ m[ok])
+    return float(sol[0]), float(sol[1]) / size
+
+
+def perspective_from_lines(gray):
+    """Hệ số PIL.Image.PERSPECTIVE đưa trang chụp lệch về hình chữ nhật dựa vào đường kẻ bảng.
+    None nếu không đủ đường kẻ, hoặc trang vốn đã phẳng (chỉ cần xoay thẳng như bản scan thường)."""
+    h, w = gray.shape
+    binary = gray < _otsu_threshold(gray)
+    unit = w / 595.0
+    hor = trace_lines(binary, max(int(9 * unit), 12), 60 * unit)
+    ver = trace_lines(np.ascontiguousarray(binary.T), max(int(6 * unit), 10), 20 * unit)
+    # đường dọc thật phải gặp đường ngang (nét chữ, mép giấy, vân bàn thì không)
+    ver = [v for v in ver if any(l[0] - 9 <= v[2] <= l[1] + 9 and v[0] - 15 <= l[2] + l[3] * (v[2] - (l[0] + l[1]) / 2) <= v[1] + 15
+                                 for l in hor)]
+    if len(hor) < 3 or len(ver) < 3:
+        return None
+    cx, cy = w / 2, h / 2
+    sh, wh = _vanishing(hor, cx, cy, h)
+    sv, wv = _vanishing(ver, cy, cx, h)
+    # ảnh gốc = tâm + X*(1, sh, wh) + Y*(sv, 1, wv) (tọa độ thuần nhất, gốc đặt ở tâm trang)
+    nh, nv = math.hypot(1, sh), math.hypot(1, sv)
+    m = np.array([[1 / nh, sv / nv, 0], [sh / nh, 1 / nv, 0], [wh / nh, wv / nv, 1]])
+    corners = np.array([[-cx, cx, cx, -cx], [-cy, -cy, cy, cy], [1, 1, 1, 1]])
+    p = m @ corners
+    if p[2].min() < 0.6 or p[2].max() > 1.6:
+        return None
+    p = p[:2] / p[2]
+    t = math.atan2(sh, 1)
+    turned = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]]) @ corners[:2]
+    if np.abs(p - turned).max() < 4 * unit:
+        return None
+    to_center = np.array([[1, 0, -cx], [0, 1, -cy], [0, 0, 1.0]])
+    back = np.array([[1, 0, cx], [0, 1, cy], [0, 0, 1.0]])
+    full = back @ m @ to_center
+    return tuple((full / full[2, 2]).ravel()[:8])
+
+
 def _line_edge(x0, top, x1, bottom, orient):
     return {
         "x0": x0, "x1": x1, "top": top, "bottom": bottom, "doctop": top,
@@ -434,7 +585,139 @@ def detect_lines(gray, sx, sy):
     return edges, line_mask
 
 
-def estimate_styles(words, ink_bool, sx, sy, height_factor):
+def _faint_grid(gray, sx, sy):
+    """Khôi phục bảng ngang bị đứt nét khi ít nhất ba hàng có chung các đường dọc."""
+    enhanced = _local_contrast(gray)
+    ink = enhanced < 205
+
+    def peaks(profile, scale):
+        indices = np.flatnonzero(profile > 0.49)
+        return [int(round(g.mean())) for g in np.split(indices, np.where(np.diff(indices)*scale > 2)[0]+1)
+                if g.size and (g[-1]-g[0])*scale < 3]
+
+    rows = peaks(ink.mean(axis=1), sy)
+    groups = np.split(rows, np.where(np.diff(rows)*sy > 90)[0]+1)
+    mask = np.zeros_like(ink)
+    edges = []
+    for ys in groups:
+        if len(ys) < 4 or np.min(np.diff(ys))*sy < 6:
+            continue
+        top, bottom = ys[0], ys[-1]
+        xs = peaks(ink[top:bottom].mean(axis=0), sx)
+        xs = [x for x in xs if 0.01*ink.shape[1] < x < ink.shape[1]-1]
+        if len(xs) < 3 or np.min(np.diff(xs))*sx < 8:
+            continue
+        # Không nối hai bảng riêng biệt hoặc ép tách ô gộp.
+        if any(ink[a:b, x-3:x+4].any(axis=1).mean() < 0.35
+               for a, b in zip(ys, ys[1:]) for x in xs):
+            continue
+        if any(ink[y-4:y+5, a:b].any(axis=0).mean() < 0.35
+               for a, b in zip(xs, xs[1:]) for y in ys):
+            continue
+        for y in ys:
+            edges.append(_line_edge(xs[0]*sx, y*sy, xs[-1]*sx, y*sy, "h"))
+            mask[max(0,y-4):y+5, xs[0]-3:xs[-1]+4] = True
+        for x in xs:
+            edges.append(_line_edge(x*sx, top*sy, x*sx, bottom*sy, "v"))
+            mask[max(0,top-3):bottom+4, x-3:x+4] = True
+    return edges, mask, enhanced
+
+
+def detect_photo_lines(gray, sx, sy):
+    """Như detect_lines nhưng cho ảnh chụp: đường kẻ có thể còn hơi nghiêng/cong nên dò theo chuỗi đoạn mực,
+    rồi nắn mỗi đường về đúng một tọa độ. Các bảng trên trang dùng chung vạch cột để Excel không sinh cột vụn."""
+    binary = gray < _otsu_threshold(gray)
+    hor = trace_lines(binary, max(int(9 / sx), 12), int(40 / sx))
+    ver = trace_lines(np.ascontiguousarray(binary.T), max(int(5 / sy), 10), int(12 / sy))
+
+    def y_at(l, x):
+        return l[2] + l[3] * (x - (l[0] + l[1]) / 2)
+
+    tol_x, tol_y = 5 / sx, 5 / sy
+    ver = [v for v in ver if sum(l[0] - tol_x <= v[2] <= l[1] + tol_x and v[0] - tol_y <= y_at(l, v[2]) <= v[1] + tol_y
+                                 for l in hor) >= 2]
+    mask = np.zeros_like(binary)
+    for l in hor:
+        for r, a, b in l[4]:
+            mask[r, a:b] = True
+    for l in ver:
+        for c, a, b in l[4]:
+            mask[a:b, c] = True
+
+    def snap(values, weights, tol):
+        """Gom các tọa độ sát nhau về trung bình có trọng số."""
+        order = np.argsort(values)
+        out, group = {}, []
+        for i in list(order) + [None]:
+            if group and (i is None or values[i] - values[group[-1]] > tol or values[i] - values[group[0]] > 2 * tol):
+                mean = float(np.average([values[k] for k in group], weights=[weights[k] for k in group]))
+                out.update((k, mean) for k in group)
+                group = []
+            if i is not None:
+                group.append(i)
+        return [out[i] for i in range(len(values))]
+
+    vx = snap([v[2] * sx for v in ver], [v[1] - v[0] for v in ver], 6.0) if ver else []
+    hy = snap([l[2] * sy for l in hor], [l[1] - l[0] for l in hor], 4.0) if hor else []
+
+    def reach(v, marks, tol):
+        near = min(marks, key=lambda m: abs(m - v), default=v)
+        return near if abs(near - v) <= tol else v
+
+    edges = []
+    for l, y in zip(hor, hy):
+        edges.append(_line_edge(reach(l[0] * sx, vx, 7), y, reach(l[1] * sx, vx, 7), y, "h"))
+    for v, x in zip(ver, vx):
+        # hai đầu đường dọc: đúng vào đường ngang mà nó chạm trên ảnh
+        cross = [(y_at(l, v[2]), y) for l, y in zip(hor, hy) if l[0] - tol_x <= v[2] <= l[1] + tol_x]
+        ends = [min(((abs(cy - e), y) for cy, y in cross), default=(tol_y * 2, 0)) for e in (v[0], v[1])]
+        top, bottom = [y if d <= tol_y * 1.4 else e * sy for (d, y), e in zip(ends, (v[0], v[1]))]
+        if bottom - top > 3:
+            edges.append(_line_edge(x, top, x, bottom, "v"))
+    return edges + bridge_gaps(edges), _dilate(mask, 2)
+
+
+def bridge_gaps(edges):
+    """Đường kẻ in/scan bị đứt giữa ô: kéo dài tới đường vuông góc kế tiếp. Chỗ dừng đúng ở đường vuông góc là ô gộp thật -> để yên."""
+    extra = []
+    for orient, a0, a1, pos in (("h", "x0", "x1", "top"), ("v", "top", "bottom", "x0")):
+        across = [(e["x0" if orient == "h" else "top"], e["top" if orient == "h" else "x0"],
+                   e["bottom" if orient == "h" else "x1"]) for e in edges if e["orientation"] != orient]
+        for e in edges:
+            if e["orientation"] != orient:
+                continue
+            at = e[pos]
+            marks = sorted({m for m, lo, hi in across if lo - 3 <= at <= hi + 3})
+            if len(marks) < 2:
+                continue
+            lo, hi = e[a0], e[a1]
+            on = [any(abs(m - v) <= 3 for m in marks) for v in (lo, hi)]
+            if all(on) or not any(on):
+                continue  # đủ hai đầu, hoặc là gạch chân chữ nằm lọt trong ô
+            if on[0]:
+                lo, hi = hi, next((m for m in marks if m > hi), None)
+            else:
+                lo, hi = next((m for m in reversed(marks) if m < lo), None), lo
+            if lo is None or hi is None:
+                continue
+            extra.append(_line_edge(lo, at, hi, at, "h") if orient == "h" else _line_edge(at, lo, at, hi, "v"))
+    # viền ngoài bị mất hẳn một đoạn: hai đường ngang trên dưới đều dừng ở đó và bên trong vẫn có vạch cột chạy qua
+    hs = [e for e in edges if e["orientation"] == "h"]
+    vs = [e for e in edges + extra if e["orientation"] == "v"]
+    for x in sorted({e["x0"] for e in vs}):
+        own = sorted((e["top"], e["bottom"]) for e in vs if e["x0"] == x)
+        end = own[0][1]
+        for top, bottom in own[1:]:
+            if top - end > 3:
+                stops = [any(abs(h["top"] - y) <= 3 and min(abs(h["x0"] - x), abs(h["x1"] - x)) <= 3 for h in hs) for y in (end, top)]
+                inner = any(e["x0"] != x and e["top"] <= end + 3 and e["bottom"] >= top - 3 for e in vs)
+                if all(stops) and inner:
+                    extra.append(_line_edge(x, end, x, top, "v"))
+            end = max(end, bottom)
+    return extra
+
+
+def estimate_styles(words, ink_bool, sx, sy, height_factor, photo=False):
     """Cỡ chữ đều theo dòng + nhận chữ đậm theo độ dày nét trên ảnh."""
     if not words:
         return
@@ -460,6 +743,33 @@ def estimate_styles(words, ink_bool, sx, sy, height_factor):
         for w in ws:
             w["size"] = size
             w["fontname"] = "TimesNewRoman-Bold" if bold else "TimesNewRoman"
+    if photo:
+        photo_bold([seg for l in lines for seg in l["segments"]], ink_bool, border, sx, sy)
+
+
+def photo_bold(segs, ink, border, sx, sy):
+    """Ảnh chụp có nét nhòe nên độ dày nét đậm/thường khá gần nhau: tách thành 2 nhóm theo từng cụm chữ
+    (trong một hàng tiêu đề vẫn có cột đậm, cột không)."""
+    strokes = []
+    for seg in segs:
+        area = perim = 0
+        for w in seg:
+            box = np.s_[max(int(w["top"] / sy), 0):int(w["bottom"] / sy) + 1, max(int(w["x0"] / sx), 0):int(w["x1"] / sx) + 1]
+            area += int(ink[box].sum())
+            perim += int(border[box].sum())
+        strokes.append(2 * area / max(perim, 1))
+    order = np.sort(strokes)
+    if len(order) < 4:
+        return
+    cuts = [(i * (len(order) - i) * (order[i:].mean() - order[:i].mean()) ** 2, i) for i in range(1, len(order))]
+    i = max(cuts)[1]
+    if order[i:].mean() < 1.15 * order[:i].mean():
+        limit = float("inf")  # cả trang cùng một độ đậm
+    else:
+        limit = (order[i - 1] + order[i]) / 2
+    for seg, stroke in zip(segs, strokes):
+        for w in seg:
+            w["fontname"] = "TimesNewRoman-Bold" if stroke > limit else "TimesNewRoman"
 
 
 # ============================================================================
@@ -505,15 +815,17 @@ def fix_ocr_number(text):
     return text.replace("§", "8")
 
 
-def tesseract_words(img, psm, min_conf=15):
-    data = pytesseract.image_to_data(img, lang="vie", config=f"--oem 1 --psm {psm}", output_type=pytesseract.Output.DICT)
+def tesseract_words(img, psm, min_conf=15, extra="", keep_bars=False):
+    data = pytesseract.image_to_data(img, lang="vie", config=f"--oem 1 --psm {psm} {extra}".strip(), output_type=pytesseract.Output.DICT)
     out = []
     for i, text in enumerate(data["text"]):
-        text = fix_ocr_number((text or "").strip())
+        text = (text or "").strip()
+        if not (keep_bars and re.fullmatch(r"[BS]\d{1,3}", text)):  # mã hàng B16, S5: không đổi thành 816, 55
+            text = fix_ocr_number(text)
         conf = float(data["conf"][i])
         if not text or conf < min_conf:
             continue
-        if len(text) <= 2 and all(ch in "|¡!Ịị[]{}lI1iĨ_" for ch in text) and conf < 85:
+        if not keep_bars and len(text) <= 2 and all(ch in "|¡!Ịị[]{}lI1iĨ_" for ch in text) and conf < 85:
             continue  # vệt đường kẻ bảng còn sót bị đọc thành | ¡ Ị
         if not any(ch.isalnum() for ch in text) and (conf < 60 or len(text) > 2):
             continue  # vết bẩn, đường gạch trang trí bị đọc thành ký tự lạ (x*x*, —__—)
@@ -521,11 +833,551 @@ def tesseract_words(img, psm, min_conf=15):
             continue
         x, y, w, h = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
         if w > 0 and h > 0:
-            out.append({"text": text, "px": (x, y, x + w, y + h)})
+            out.append({"text": text, "px": (x, y, x + w, y + h), "conf": conf})
     return out
 
 
-def ocr_words(clean, cells_px):
+WELL_FORMED_NUMBER = re.compile(
+    r"^\(?-?(\d{1,3}(\.\d{3})+(,\d+)?|\d{1,3}(,\d{3})+(\.\d+)?|\d+([.,]\d+)?)\)?$"
+)
+
+
+def is_ocr_number(text):
+    return sum(ch.isdigit() for ch in text) >= 2 and all(ch.isdigit() or ch in ".,-()" for ch in text)
+
+
+def verify_numbers(clean, words):
+    """Đọc lại từng con số 3 lần (cắt sát, xoá hoa văn chìm, nhiều cỡ ảnh, chỉ cho phép chữ số) rồi lấy đa số phiếu.
+    Hoa văn/nền hoá đơn hay làm OCR đọc dư hoặc sai chữ số (444.444 -> 4441.444).
+    Số mà các lần đọc không thống nhất được đánh dấu "doubt" để tô vàng trong Excel."""
+    targets = [w for w in words if is_ocr_number(w["text"])]
+    if not targets:
+        return
+    h_img, w_img = clean.shape
+    votes = [[w["text"]] for w in targets]
+    # 2 mức xoá nền: nét mực đậm giữ nguyên, hoa văn nhạt -> trắng; mỗi lượt dùng 1 cỡ ảnh khác nhau
+    for scale, white in ((1.0, 170), (1.5, 200), (0.75, 170)):
+        crops = []
+        for w in targets:
+            x0, y0, x1, y1 = w["px"]
+            crop = clean[max(0, y0 - 5):min(h_img, y1 + 5), max(0, x0 - 5):min(w_img, x1 + 5)].copy()
+            crop[crop > white] = 255
+            img = Image.fromarray(crop)
+            if scale != 1.0:
+                img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.LANCZOS)
+            crops.append(np.array(img))
+        gap = 30
+        for start in range(0, len(crops), 150):
+            part = crops[start:start + 150]
+            canvas = np.full((sum(c.shape[0] + gap for c in part) + gap, max(c.shape[1] for c in part) + 2 * gap), 255, np.uint8)
+            spans, y = [], gap
+            for c in part:
+                canvas[y:y + c.shape[0], gap:gap + c.shape[1]] = c
+                spans.append((y, y + c.shape[0]))
+                y += c.shape[0] + gap
+            found = [[] for _ in part]
+            for wd in tesseract_words(Image.fromarray(canvas), 6, min_conf=0, extra="-c tessedit_char_whitelist=0123456789.,-()"):
+                cy = (wd["px"][1] + wd["px"][3]) / 2
+                for k, (top, bottom) in enumerate(spans):
+                    if top - gap / 2 <= cy <= bottom + gap / 2:
+                        found[k].append((wd["px"][0], wd["text"]))
+                        break
+            for k, items in enumerate(found):
+                votes[start + k].append("".join(t for _, t in sorted(items)))
+    for w, texts in zip(targets, votes):
+        good = Counter(t for t in texts if WELL_FORMED_NUMBER.match(t) and is_ocr_number(t))
+        best, n = good.most_common(1)[0] if good else (w["text"], 0)
+        same_digits = re.sub(r"\D", "", best) == re.sub(r"\D", "", w["text"])
+        if n >= 2 and n > good.get(w["text"], 0):
+            if same_digits and WELL_FORMED_NUMBER.match(w["text"]):
+                w["doubt"] = True  # chỉ khác dấu chấm/phẩy: không tự đổi, để người dùng dò lại
+            else:
+                w["text"] = best
+        if texts.count(w["text"]) < 3:
+            w["doubt"] = True
+
+
+def ink_rows(crop):
+    """Các dải hàng có mực đậm trong 1 ô (mỗi dải ~ 1 dòng chữ)."""
+    rows = np.nonzero((crop < 140).sum(axis=1) >= 2)[0]
+    if not len(rows):
+        return []
+    parts = np.split(rows, np.nonzero(np.diff(rows) > 3)[0] + 1)
+    return [(int(p[0]), int(p[-1]) + 1) for p in parts if p[-1] - p[0] >= 12]
+
+
+# Chữ trên ảnh chụp thường mờ: ảnh thu về ~180 DPI cho nét gọn, đọc đúng hơn ảnh phóng to; đọc cả hai cỡ để đối chiếu
+PHOTO_SCALE = 0.6
+
+
+def scaled_words(img, scale, psm, min_conf=25, extra=""):
+    """OCR ảnh ở cỡ khác nhưng trả tọa độ theo ảnh gốc."""
+    pil = Image.fromarray(img)
+    if scale != 1.0:
+        pil = pil.resize((max(1, round(pil.width * scale)), max(1, round(pil.height * scale))), Image.LANCZOS)
+    words = tesseract_words(pil, psm, min_conf=min_conf, extra=extra, keep_bars=True)
+    for w in words:
+        w["px"] = tuple(int(round(v / scale)) for v in w["px"])
+    return words
+
+
+def last_glyph_one(ink):
+    """Ký tự cuối là số 1 có chân chứ không phải chữ I: bên phải thân, đầu trên không có chân mà đầu dưới có.
+    Trả về cột bắt đầu của thân số 1, hoặc None."""
+    rows = np.nonzero(ink.sum(axis=1) >= 2)[0]
+    if len(rows) < 12:
+        return None
+    ink = ink[rows[0]:rows[-1] + 1]
+    h = len(ink)
+    solid = np.nonzero(ink[int(h * 0.35):int(h * 0.7)].mean(axis=0) > 0.6)[0]
+    if not len(solid):
+        return None
+    stem = np.split(solid, np.nonzero(np.diff(solid) > 1)[0] + 1)[-1]
+    right = int(stem[-1])
+
+    def reach(part):  # nét còn liền với thân thò sang phải bao xa
+        cols, n = part.any(axis=0), 0
+        while right + n + 1 < len(cols) and cols[right + n + 1]:
+            n += 1
+        return n / h
+
+    edge = max(2, round(h * 0.1))
+    if len(stem) > 0.3 * h or reach(ink[:edge]) > 0.05 or reach(ink[-edge:]) < 0.06:
+        return None
+    return int(stem[0])
+
+
+def fix_letter_one(word, img, offset=(0, 0)):
+    """HI6 -> H16; HI, THAI -> H1, THA1 (và H bị sót số 1) khi hình ký tự cuối đúng là số 1."""
+    text = re.sub(r"(?<=[A-Z])[Il|](?=\d)", "1", word["text"])
+    if re.fullmatch(r"[A-Z]{1,5}[Il|]?", text):
+        x0, y0, x1, y1 = word["px"]
+        x0, x1, y0, y1 = max(0, x0 - offset[0]), max(0, x1 - offset[0]), max(0, y0 - offset[1]), max(0, y1 - offset[1])
+        extra = int(0.6 * (y1 - y0))
+        start = last_glyph_one(img[y0:y1, x0:x1 + extra] < 140) if y1 > y0 else None
+        if start is not None:
+            if text[-1] in "Il|" and len(text) > 1:
+                text = text[:-1] + "1"
+            elif text[-1] not in "ARIl|1" or x0 + start >= x1 - 1:
+                text += "1"
+                word["px"] = (word["px"][0], word["px"][1], word["px"][2] + extra // 2, word["px"][3])
+    word["text"] = text
+
+
+def tidy_cell(words):
+    """Bỏ vết bẩn / dấu tích viết tay bị đọc thành ký hiệu lạ trong ô bảng (giữ ô chỉ có dấu gạch)."""
+    if len(words) == 1 and words[0]["text"] in ("-", "–", "+", "%"):
+        return words
+    out = []
+    for w in words:
+        text = re.sub(r"^[“”‘’\"'`´°•·~^*]+|[“”‘’\"'`´°•·~^*]+$", "", w["text"])
+        if any(ch.isalnum() for ch in text) or text in ("-", "–", "+", "%", "/", "&", "x", "|"):
+            lead, n = w["text"].find(text), max(len(w["text"]), 1)
+            x0, y0, x1, y1 = w["px"]
+            out.append({**w, "text": text, "px": (x0 + (x1 - x0) * lead // n, y0, x0 + (x1 - x0) * (lead + len(text)) // n, y1)})
+    if len(out) == 1 and out[0]["text"] in ("Tống", "Tông", "Tồng"):
+        out[0]["text"] = "Tổng"  # nhãn dòng cộng, dấu hỏi hay bị đọc nhầm
+    if len(out) == 1 and out[0]["text"] in ("l", "I", "|"):
+        out[0]["text"] = "1"
+    return out
+
+
+def components(ink):
+    """Các mảng mực liền nhau (8 hướng) -> [(x0, y0, x1, y1, số điểm, các đoạn)]; viết riêng để khỏi cần thêm thư viện."""
+    h, w = ink.shape
+    padded = np.zeros((h, w + 2), np.int8)
+    padded[:, 1:-1] = ink
+    d = np.diff(padded, axis=1)
+    rows, starts = np.nonzero(d == 1)
+    ends = np.nonzero(d == -1)[1]
+    runs = list(zip(rows.tolist(), starts.tolist(), ends.tolist()))
+    parent = list(range(len(runs)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    first = 0
+    for i, (r, a, b) in enumerate(runs):
+        while runs[first][0] < r - 1:
+            first += 1
+        for j in range(first, i):
+            if runs[j][0] == r - 1 and runs[j][1] <= b and a <= runs[j][2]:
+                parent[root(i)] = root(j)
+    groups = {}
+    for i, run in enumerate(runs):
+        groups.setdefault(root(i), []).append(run)
+    return [(min(r[1] for r in g), g[0][0], max(r[2] for r in g), max(r[0] for r in g) + 1, sum(r[2] - r[1] for r in g), g)
+            for g in groups.values()]
+
+
+def number_glyphs(crop):
+    """Tách ô có thể là số thành từng ký tự theo hình: [("d", ảnh 16x24, tỉ lệ rộng/cao, hộp) | (".", ...) | (",", ...)].
+    None nếu không giống một con số gọn gàng (chữ dính nhau, nhiều dòng...)."""
+    ink = crop < 140
+    comps = [c for c in components(ink) if c[4] >= 6]
+    if not comps:
+        return None
+    tall = [c for c in comps if c[3] - c[1] >= 14 and c[2] - c[0] < 1.6 * (c[3] - c[1])]
+    if not tall:
+        return None
+    H = float(np.median([c[3] - c[1] for c in tall]))
+    tall = [c for c in tall if 0.6 * H <= c[3] - c[1]]
+    base, top = float(np.median([c[3] for c in tall])), float(np.median([c[1] for c in tall]))
+    # nối mảnh vỡ của cùng một chữ số (nét mờ bị đứt)
+    merged = []
+    for c in sorted(comps):
+        x0, y0, x1, y1 = c[:4]
+        if y1 < top - 0.25 * H or y0 > base + 0.4 * H or (y0 >= base - 0.02 * H and y1 - y0 < 0.12 * H and x1 - x0 > 3 * (y1 - y0)):
+            continue  # vết bẩn ngoài dòng chữ, mẩu đường kẻ sót
+        if merged:
+            p = merged[-1]
+            shared = min(p[2], x1) - max(p[0], x0)
+            low = y0 > top + 0.6 * H or p[1] > top + 0.6 * H
+            if shared > 0.5 * min(p[2] - p[0], x1 - x0) and not (low and max(y1, p[3]) > base + 0.08 * H):
+                merged[-1] = [p[0], min(p[1], y0), max(p[2], x1), max(p[3], y1), p[4] + c[4], p[5] + c[5]]
+                continue
+        merged.append([x0, y0, x1, y1, c[4], c[5]])
+    out = []
+    for x0, y0, x1, y1, n, runs in merged:
+        gh, gw = y1 - y0, x1 - x0
+        if gh >= 0.75 * H:
+            if gh > 1.18 * H or gw > 0.95 * H or abs(y1 - base) > 0.2 * H:
+                return None  # dính nhau hoặc lệch dòng
+            m = np.zeros((gh, gw), np.uint8)
+            for r, a, b in runs:
+                m[r - y0, a - x0:b - x0] = 255
+            small = np.array(Image.fromarray(m).resize((16, 24), Image.BOX), np.float32) / 255.0
+            out.append(("d", small, gw / gh, (x0, y0, x1, y1)))
+        elif y0 > top + 0.6 * H and gh <= 0.5 * H and gw <= 0.4 * H:
+            if n < 0.004 * H * H:
+                continue
+            out.append(("," if gh > 0.21 * H and y1 > base + 0.06 * H else ".", None, gw / gh, (x0, y0, x1, y1)))
+        elif gh < 0.2 * H and gw < 0.2 * H:
+            continue  # hạt bụi
+        else:
+            return None
+    while out and out[0][0] != "d":
+        out.pop(0)
+    # dấu ở cuối và cách xa chữ số là vết bẩn
+    while out and out[-1][0] != "d":
+        out.pop()
+    for a, b in zip(out, out[1:]):
+        if b[3][0] - a[3][2] > 0.8 * H:
+            return None
+    return out or None
+
+
+def learn_digits(samples):
+    """samples: [(các ký tự hình, chuỗi số đã chắc chắn)] trong chính tài liệu này -> mẫu nét của từng chữ số."""
+    bank = {}
+    for glyphs, text in samples:
+        for g, ch in zip(glyphs, text):
+            if g[0] == "d" and ch.isdigit():
+                bank.setdefault(ch, []).append(np.concatenate([g[1].ravel(), [4.0 * g[2]]]))
+    return {ch: np.array(v[:60]) for ch, v in bank.items()}
+
+
+def read_digit(g, bank):
+    """(chữ số giống nhất, độ rõ ràng 0..1) so với mẫu trong tài liệu; 0 khi hình không giống chữ số nào."""
+    v = np.concatenate([g[1].ravel(), [4.0 * g[2]]])
+    dist = sorted((float(np.sort(((m - v) ** 2).sum(axis=1))[:3].mean()), ch) for ch, m in bank.items())
+    if len(dist) < 2:
+        return "", 0.0
+    if dist[0][0] > 60:
+        return dist[0][1], 0.0
+    return dist[0][1], 1 - dist[0][0] / max(dist[1][0], 1e-6)
+
+
+def is_dash_cell(crop):
+    """Ô chỉ có một dấu gạch ngang ("-": không có số liệu). Tesseract luôn bỏ sót nên nhận theo hình."""
+    h, w = crop.shape
+    marks = [c for c in components(crop < 140) if c[2] - c[0] >= 8 or c[3] - c[1] >= 8]
+    marks = [c for c in marks if c[1] > 2 and c[3] < h - 2 and c[0] > 1]
+    dashes = [c for c in marks if 8 <= c[2] - c[0] <= 45 and 3 <= c[3] - c[1] <= 12 and c[2] - c[0] >= 1.6 * (c[3] - c[1])
+              and 0.2 * h < (c[1] + c[3]) / 2 < 0.85 * h and c[4] >= 0.5 * (c[2] - c[0]) * (c[3] - c[1])]
+    if len(dashes) != 1 or any(max(c[2] - c[0], c[3] - c[1]) > 12 for c in marks if c is not dashes[0]):
+        return None  # ngoài dấu gạch chỉ được có hạt bụi nhỏ
+    return dashes[0][:4]
+    x0, y0, x1, y1, n, _ = marks[0]
+    if 8 <= x1 - x0 <= 45 and 3 <= y1 - y0 <= 12 and x1 - x0 >= 1.6 * (y1 - y0) and 0.2 * h < (y0 + y1) / 2 < 0.85 * h \
+            and n >= 0.5 * (x1 - x0) * (y1 - y0):
+        return x0, y0, x1, y1
+    return None
+
+
+def digits_of(text):
+    return re.sub(r"\D", "", text)
+
+
+def looks_numeric(text):
+    return bool(text) and sum(ch.isdigit() for ch in text) >= 0.6 * len(text.replace(" ", "")) and not re.search(r"[^\W\d_]{2}|[%/:]\s*$", text)
+
+
+def settle_numbers(cells, store=None):
+    """Chốt các ô số. cells: [{"glyphs", "texts": đọc thường, "digits": đọc chỉ cho phép chữ số, "column"}].
+    Kết hợp phiếu của nhiều lần OCR với việc nhận từng chữ số theo chính nét chữ trong trang (học từ các ô mà mọi lần đọc
+    đều khớp); dấu chấm/phẩy lấy theo hình vì OCR hay bỏ sót. Trả về [(chuỗi số, chưa chắc)] hoặc None nếu ô không phải số."""
+    by_column = {}
+    for c in cells:
+        if any(c["texts"]) or c["glyphs"]:
+            by_column.setdefault(c["column"], []).append(sum(looks_numeric(t) and not re.search(r"[^\W\d_]", t) for t in c["texts"]) * 2 > len(c["texts"]))
+    samples = []
+    reliable = []
+    for c in cells:
+        c["numeric"] = sum(looks_numeric(t) and not re.search(r"[^\W\d_]", t) for t in c["texts"]) * 2 > len(c["texts"])
+        c["wordy"] = sum(sum(ch.isalpha() for ch in t) >= 3 for t in c["texts"]) * 2 > len(c["texts"])
+        col = by_column.get(c["column"], [])
+        c["in_numeric_column"] = len(col) >= 4 and sum(col) >= 0.6 * len(col)
+        votes = Counter(digits_of(t) for t in c["texts"] + c["digits"] if looks_numeric(t))
+        c["votes"] = votes
+        if c["glyphs"] and votes and c["numeric"]:
+            best, n = votes.most_common(1)[0]
+            if n >= 4 and len(best) == sum(g[0] == "d" for g in c["glyphs"]):
+                it = iter(best)
+                samples.append((c["glyphs"], "".join(next(it) if g[0] == "d" else g[0] for g in c["glyphs"])))
+                if len(votes) == 1:
+                    reliable.append(samples[-1])
+    saved = store.load() if store is not None else {}
+    if store is not None:
+        store.remember(reliable)
+    bank = learn_digits(samples)
+    full_bank = len(bank) == 10 and min(len(v) for v in bank.values()) >= 3
+    out = []
+    for c in cells:
+        glyphs = c["glyphs"]
+        if not c["numeric"] and not (c["in_numeric_column"] and not c["wordy"] and (glyphs or c["votes"])):
+            out.append(None)
+            continue
+        by_shape, clear = "", 0.0
+        if glyphs and full_bank:
+            read = [read_digit(g, bank) if g[0] == "d" else (g[0], 1.0) for g in glyphs]
+            by_shape, clear = "".join(r[0] for r in read), min(r[1] for r in read)
+        if by_shape and WELL_FORMED_NUMBER.match(by_shape) and clear > 0.2:
+            backing = c["votes"].get(digits_of(by_shape), 0)
+            if c["numeric"] or c["in_numeric_column"] or clear > 0.4:
+                out.append((by_shape, not (backing >= 2 or (backing and clear > 0.4))))
+                continue
+        # Mẫu từ file khác chỉ phân xử khi OCR không có đa số rõ ràng.
+        if saved and glyphs and c["votes"]:
+            votes = c["votes"]
+            highest = max(votes.values())
+            if highest * 2 <= sum(votes.values()):
+                candidate = match_digits(glyphs, saved)
+                if WELL_FORMED_NUMBER.fullmatch(candidate) and votes[digits_of(candidate)] == highest:
+                    out.append((candidate, True))
+                    continue
+        reads = Counter(t.replace(" ", "") for t in c["texts"] + c["digits"] if WELL_FORMED_NUMBER.match(t.replace(" ", "")))
+        if not c["numeric"] and not reads:
+            out.append(None)
+            continue
+        text, n = reads.most_common(1)[0] if reads else ("", 0)
+        total = len(c["texts"]) + len(c["digits"])
+        if glyphs and c["votes"]:  # mẫu chữ chưa đủ: chữ số theo đa số phiếu, dấu chấm/phẩy theo hình
+            best, k = c["votes"].most_common(1)[0]
+            if len(best) == sum(g[0] == "d" for g in glyphs):
+                it = iter(best)
+                shaped = "".join(next(it) if g[0] == "d" else g[0] for g in glyphs)
+                if WELL_FORMED_NUMBER.match(shaped):
+                    out.append((shaped, k * 2 <= total or bool(by_shape and digits_of(by_shape) != best and clear > 0.2)))
+                    continue
+        if not text:
+            out.append(None)
+            continue
+        # hình chữ không tách rõ được (mờ, dính, bị vệt đè) thì chỉ tin khi mọi lần đọc đều giống nhau
+        out.append((text, n < total if not glyphs else n * 3 < total * 2))
+    # Cột mà mọi số đều cùng số chữ số thập phân: dựng lại dấu cho ô đọc được chữ số nhưng hỏng dấu, và luôn đánh dấu để dò
+    for i, c in enumerate(cells):
+        same = [out[j][0] for j, o in enumerate(cells) if o["column"] == c["column"] and out[j] and out[j][0] not in ("", "-")]
+        tails = Counter(re.search(r"([.,]\d{1,2})?$", t).group(0)[:1] + "d" * len(re.search(r"([.,]\d{1,2})?$", t).group(0)[1:]) for t in same)
+        if not tails or len(same) < 6:
+            continue
+        tail, n = tails.most_common(1)[0]
+        if not tail or n < 0.9 * len(same):
+            continue
+        mark, k = tail[0], len(tail) - 1
+        wrong = out[i] and not re.search(re.escape(mark) + r"\d{%d}$" % k, out[i][0])
+        if (out[i] is None and c["in_numeric_column"] and not c["wordy"] and c["votes"]) or wrong:
+            digits = c["votes"].most_common(1)[0][0] if c["votes"] else digits_of(out[i][0])
+            if len(digits) > k:
+                whole = f"{int(digits[:-k]):,}".replace(",", "." if mark == "," else ",")
+                out[i] = (whole + mark + digits[-k:], True)
+    return out
+
+
+def photo_cell_words(pieces):
+    """Đọc các ô bảng của trang scan nhiều lần (nhiều cỡ ảnh, làm mượt nét răng cưa, chỉ cho phép chữ số) rồi chốt từng ô.
+    Ô nào các lần đọc không thống nhất thì đánh dấu "doubt" để tô vàng."""
+    gap, batches, height = 30, [[]], 0
+    for p in pieces:
+        if height + p[0].shape[0] + gap > 20000 and batches[-1]:
+            batches.append([])
+            height = 0
+        batches[-1].append(p)
+        height += p[0].shape[0] + gap
+    digits_only = "-c tessedit_char_whitelist=0123456789.,-"
+    passes = [(PHOTO_SCALE, 0, ""), (1.0, 0, ""), (0.75, 1.5, ""), (0.75, 1.5, digits_only), (1.0, 1.5, digits_only), (0.75, 0, digits_only)]
+    all_reads = []  # từng ô: kết quả của mỗi lượt đọc
+    for batch in batches:
+        if not batch:
+            continue
+        canvas = np.full((sum(p[0].shape[0] + gap for p in batch) + gap, max(p[0].shape[1] for p in batch) + 2 * gap), 255, np.uint8)
+        spans, y = [], gap
+        for crop, ox, oy in batch:
+            canvas[y:y + crop.shape[0], gap:gap + crop.shape[1]] = crop
+            spans.append((y, y + crop.shape[0], ox - gap, oy - y))
+            y += crop.shape[0] + gap
+        smooth = np.array(Image.fromarray(canvas).filter(ImageFilter.GaussianBlur(1.5)))
+
+        def read(setting):
+            scale, blur, extra = setting
+            cells = [[] for _ in batch]
+            for w in scaled_words(smooth if blur else canvas, scale, 6, min_conf=0 if extra else 25, extra=extra):
+                cy = (w["px"][1] + w["px"][3]) / 2
+                k = next((i for i, sp in enumerate(spans) if sp[0] - gap / 2 <= cy <= sp[1] + gap / 2), None)
+                if k is not None:
+                    a, b, c, d = w["px"]
+                    dx, dy = spans[k][2:]
+                    cells[k].append({**w, "px": (a + dx, b + dy, c + dx, d + dy)})
+            return cells
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            all_reads += list(zip(*ex.map(read, passes)))
+
+    infos = []
+    for (crop, ox, oy), reads in zip(pieces, all_reads):
+        infos.append({
+            "glyphs": number_glyphs(crop), "column": ox,
+            "texts": [" ".join(w["text"] for w in tidy_cell(r)) for r in reads[:3]],
+            "digits": ["".join(w["text"] for w in sorted(r, key=lambda w: w["px"][0])) for r in reads[3:]],
+        })
+    result = []
+    for (crop, ox, oy), reads, info, number in zip(pieces, all_reads, infos, settle_numbers(infos, DIGITS)):
+        if number:
+            if info["glyphs"]:
+                boxes = [g[3] for g in info["glyphs"]]
+                box = (min(b[0] for b in boxes) + ox, min(b[1] for b in boxes) + oy, max(b[2] for b in boxes) + ox, max(b[3] for b in boxes) + oy)
+            else:
+                boxes = [w["px"] for r in reads for w in r if any(ch.isdigit() for ch in w["text"])]
+                box = tuple(int(np.median([b[i] for b in boxes])) for i in range(4))
+            result.append([{"text": number[0], "px": box, "conf": 90.0, "doubt": number[1]}])
+            continue
+        options = []
+        for r in reads[:3]:
+            words = tidy_cell(r)
+            for w in words:
+                fix_letter_one(w, crop, (ox, oy))
+            options.append(words)
+        texts = [" ".join(w["text"] for w in o) for o in options]
+        if len(set(texts)) == 3 or not all(texts):
+            # ô ngắn bị sót hoặc các lần đọc khác nhau: đọc riêng ô đó thêm một lần làm trọng tài
+            single = np.pad(crop, gap, constant_values=255)
+            again = tidy_cell([{**w, "px": (w["px"][0] + ox - gap, w["px"][1] + oy - gap, w["px"][2] + ox - gap, w["px"][3] + oy - gap)}
+                               for w in scaled_words(single, PHOTO_SCALE, 6)])
+            for w in again:
+                fix_letter_one(w, crop, (ox, oy))
+            options.append(again)
+            texts.append(" ".join(w["text"] for w in again))
+        for n in {len(o) for o in options if len(o) > 1}:  # các lần đọc cùng số chữ: bỏ phiếu theo từng chữ
+            same = [o for o in options if len(o) == n]
+            if len(same) >= 3:
+                picks = [Counter(o[i]["text"] for o in same).most_common(1)[0] for i in range(n)]
+                if all(p[1] >= 2 for p in picks):
+                    options.insert(0, [{**w, "text": p[0]} for w, p in zip(same[0], picks)])
+                    texts.insert(0, " ".join(p[0] for p in picks))
+                    texts += [texts[0]] * 2  # ưu tiên kết quả bỏ phiếu
+                    options += [options[0]] * 2
+                    break
+        numeric = [bool(WELL_FORMED_NUMBER.match(t)) for t in texts]
+        count = Counter(t for t in texts if t)
+        sure = [float(np.mean([w.get("conf", 0) for w in o])) if o else 0.0 for o in options]
+        best = max(range(len(texts)), key=lambda i: (bool(texts[i]), count[texts[i]], numeric[i], sure[i]))
+        chosen = options[best]
+        if any(numeric) and count[texts[best]] < 2:
+            for w in chosen:
+                w["doubt"] = True
+        result.append(chosen)
+    return result
+
+
+def photo_page_words(img):
+    """Chữ ngoài bảng của ảnh chụp: đọc ở cỡ gọn, bù những chữ bị sót bằng lần đọc ở cỡ lớn, thêm lại dấu chấm đầu dòng."""
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        reads = list(ex.map(lambda sc: scaled_words(img, sc, 3, min_conf=30), (0.75, 0.5, 1.0)))
+
+    def same_place(a, b):
+        w = min(a[2], b[2]) - max(a[0], b[0])
+        h = min(a[3], b[3]) - max(a[1], b[1])
+        return w > 0.6 * max(a[2] - a[0], b[2] - b[0]) and h > 0.4 * min(a[3] - a[1], b[3] - b[1])
+
+    def touches(a, b):
+        return min(a[2], b[2]) - max(a[0], b[0]) > 0 and min(a[3], b[3]) - max(a[1], b[1]) > 0.2 * min(a[3] - a[1], b[3] - b[1])
+
+    words = []
+    for i, read in enumerate(reads):
+        for w in read:
+            if any(touches(w["px"], o["px"]) for o in words):
+                continue
+            votes = [w] + [next((o for o in other if same_place(w["px"], o["px"])), None) for j, other in enumerate(reads) if j != i]
+            votes = [v for v in votes if v]
+            if len(votes) == 1 and w["conf"] < 60:
+                continue  # chỉ một lần đọc thấy và không chắc: vết bẩn
+            score = {}
+            for v in votes:
+                score[v["text"]] = score.get(v["text"], 0) + v["conf"]
+            digits = {v["text"] for v in votes if is_ocr_number(v["text"])}
+            words.append({**w, "text": max(score, key=score.get), "doubt": len(digits) > 1})
+    if not words:
+        return words
+    em = float(np.median([w["px"][3] - w["px"][1] for w in words]))
+    items = [{"text": w["text"], "x0": w["px"][0], "top": w["px"][1], "x1": w["px"][2], "bottom": w["px"][3], "src": w} for w in words]
+    drop, extra = set(), []
+    for line in group_lines(items):
+        ws = [w for seg in line["segments"] for w in seg]
+        while len(ws) > 1 and not any(ch.isalnum() for ch in ws[0]["text"]) and ws[0]["text"] not in ("-", "–", "+"):
+            drop.add(id(ws.pop(0)["src"]))  # dấu chấm đầu dòng / vết bẩn đọc thành ký hiệu lạ
+        while len(ws) > 1 and len(ws[0]["text"]) <= 2 and not ws[0]["text"][0].isdigit() and ws[1]["x0"] - ws[0]["x1"] > 0.4 * em:
+            head = img[ws[0]["top"]:ws[0]["bottom"], ws[0]["x0"]:ws[0]["x1"]] < 140
+            if np.count_nonzero(head.any(axis=1)) > 0.6 * em:
+                break  # chữ thật (I., A.)
+            drop.add(id(ws.pop(0)["src"]))
+        for w, after in zip(ws, ws[1:]):
+            if w["text"] == "Hanh" and after["text"].startswith("phúc"):
+                w["src"]["text"] = w["text"] = "Hạnh"  # quốc hiệu: dấu nặng dính vào gạch chân
+        first = ws[0]
+        if len(ws) > 1 and re.fullmatch(r"[ILH]{1,3}\.?", first["text"]) and ws[1]["text"].isupper() and len(ws[1]["text"]) > 1:
+            first["src"]["text"] = first["text"].replace("H", "II").replace("L", "I")  # số La Mã đầu mục: IH. -> III.
+        for w in ws:  # hai chữ dính liền (ánNong) mà trên ảnh có khoảng trống ở giữa
+            for cut in re.finditer(r"(?<=[^\W\d_])(?=[^\W\d_])", w["text"]):
+                if w["text"][cut.start() - 1].islower() and w["text"][cut.start()].isupper():
+                    k, px = cut.start(), w["src"]["px"]
+                    blank = np.nonzero(~(img[px[1]:px[3], px[0]:px[2]] < 140).any(axis=0))[0]
+                    gaps = np.split(blank, np.nonzero(np.diff(blank) > 1)[0] + 1) if len(blank) else []
+                    widest = max((g for g in gaps if g[0] > 0 and g[-1] < px[2] - px[0] - 1), key=len, default=[])
+                    if len(widest) >= 0.12 * em:
+                        tail = {**w["src"], "text": w["text"][k:], "px": (px[0] + int(widest[-1]), px[1], px[2], px[3])}
+                        w["src"].update(text=w["text"][:k], px=(px[0], px[1], px[0] + int(widest[0]), px[3]))
+                        extra.append(tail)
+                    break
+        x1 = int(first["x0"] - 0.25 * em)
+        x0 = max(0, int(first["x0"] - 2.5 * em))
+        y0, y1 = max(0, int(first["top"] - 0.1 * em)), int(first["bottom"] + 0.1 * em)
+        if x1 - x0 < em or not first["text"][0].isalnum():
+            continue
+        ys, xs = np.nonzero(img[y0:y1, x0:x1] < 140)
+        if not len(ys):
+            continue
+        bw, bh = np.ptp(xs) + 1, np.ptp(ys) + 1
+        if 0.12 * em <= bh <= 0.45 * em and 0.6 <= bw / bh <= 1.7 and len(ys) >= 0.6 * bw * bh:
+            src = first["src"]
+            src["text"] = "• " + src["text"]
+            src["px"] = (int(x0 + xs.min()), *src["px"][1:])
+    return [w for w in words if id(w) not in drop] + extra
+
+
+def ocr_words(clean, cells_px, photo=False, full=None):
     """Chữ ngoài bảng: OCR cả trang 1 lần. Chữ trong bảng: ghép tất cả ô thành 1 ảnh dọc
     rồi OCR 1 lần (nhanh hơn rất nhiều so với gọi OCR cho từng ô, mà vẫn chính xác)."""
 
@@ -534,11 +1386,14 @@ def ocr_words(clean, cells_px):
         return any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in cells_px)
 
     h_img, w_img = clean.shape[:2]
-    page_mask = clean.copy()
+    page_mask = clean.copy() if full is None else full.copy()
     for x0, y0, x1, y1 in cells_px:
-        page_mask[max(0, y0):min(h_img, y1), max(0, x0):min(w_img, x1)] = 255  # che vùng bảng khi OCR cả trang
-    raw = [w for w in tesseract_words(page_mask, 3) if not in_cell(w["px"])]
+        pad = 0 if full is None else 8  # ảnh còn nguyên đường kẻ (để giữ dấu nặng trên chữ gạch chân) nên che rộng hơn
+        page_mask[max(0, y0 - pad):min(h_img, y1 + pad), max(0, x0 - pad):min(w_img, x1 + pad)] = 255  # che vùng bảng khi OCR cả trang
+    raw = [w for w in (photo_page_words(page_mask) if photo else tesseract_words(page_mask, 3)) if not in_cell(w["px"])]
 
+    if photo:
+        verify_numbers(clean, raw)  # số trong bảng có cách đối chiếu riêng (settle_numbers)
     pieces, gap = [], 30
     for x0, y0, x1, y1 in cells_px:
         cy0, cy1 = max(0, y0 + 3), min(h_img, y1 - 2)
@@ -546,10 +1401,17 @@ def ocr_words(clean, cells_px):
         if cy1 <= cy0 or cx1 <= cx0:
             continue
         crop = clean[cy0:cy1, cx0:cx1]
+        dash = is_dash_cell(crop) if photo and crop.size else None
+        if dash:
+            raw.append({"text": "-", "px": (dash[0] + cx0, dash[1] + cy0, dash[2] + cx0, dash[3] + cy0)})
+            continue
         if crop.size == 0 or (crop < 140).mean() < 0.003:
             continue
         pieces.append((crop, cx0, cy0))
-    if pieces:
+    if photo:
+        for words in photo_cell_words(pieces):
+            raw += words
+    elif pieces:
         width = max(p[0].shape[1] for p in pieces) + 2 * gap
         # chia thành nhiều ảnh nếu bảng quá dài
         batch, height = [], 0
@@ -570,13 +1432,30 @@ def ocr_words(clean, cells_px):
                 canvas[y:y + h, gap:gap + w] = crop
                 spans.append((y, y + h, ox - gap, oy - y))
                 y += h + gap
+            got_rows = {}
             for wd in tesseract_words(canvas, 6, min_conf=25):
                 cy = (wd["px"][1] + wd["px"][3]) / 2
-                for top, bottom, dx, dy in spans:
+                for k, (top, bottom, dx, dy) in enumerate(spans):
                     if top - gap / 2 <= cy <= bottom + gap / 2:
+                        got_rows.setdefault(k, []).append((wd["px"][1] - top, wd["px"][3] - top))
                         a, b, c, d = wd["px"]
-                        raw.append({"text": wd["text"], "px": (a + dx, b + dy, c + dx, d + dy)})
+                        raw.append({**wd, "px": (a + dx, b + dy, c + dx, d + dy)})
                         break
+            # Dòng có mực mà không đọc ra chữ nào (kể cả 1 dòng giữa ô nhiều dòng) -> cắt riêng dòng đó đọc lại
+            for k, (crop, ox, oy) in enumerate(batch):
+                for r0, r1 in ink_rows(crop):
+                    if any(min(r1, b) - max(r0, a) > 0.3 * (r1 - r0) for a, b in got_rows.get(k, [])):
+                        continue
+                    y0 = max(0, r0 - 4)
+                    strip = crop[y0:r1 + 4]
+                    single = np.pad(np.where(strip > 170, 255, strip).astype(np.uint8), gap, constant_values=255)
+                    for wd in tesseract_words(single, 6, min_conf=25):
+                        a, b, c, d = wd["px"]
+                        dx, dy = ox - gap, oy + y0 - gap
+                        raw.append({**wd, "px": (a + dx, b + dy, c + dx, d + dy)})
+    DIGITS.letters.process(clean, raw)
+    if not photo:
+        verify_numbers(clean, raw)
     return raw
 
 
@@ -586,7 +1465,7 @@ def ocr_words(clean, cells_px):
 def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=True, clean_scan=False):
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         page = pdf.pages[page_no - 1]
-        kind = page_kind(page)
+        kind, photo = page_kind(page), False
         if clean_scan and use_ocr and kind == KIND_SCAN_TEXT:
             kind = KIND_SCAN
         if kind == KIND_SCAN and not use_ocr:
@@ -601,19 +1480,35 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
             dpi = OCR_DPI if kind == KIND_SCAN else 200
             rgb_pil = render_rgb(pdf_bytes, page_no - 1, dpi)
             pil = rgb_pil.convert("L")
-            angle = estimate_skew(pil)
-            if angle:
+            photo = kind == KIND_SCAN  # mọi trang phải OCR đều đi đường đọc kỹ
+            if photo and uneven_lighting(np.array(pil)):
+                pil = Image.fromarray(flatten_lighting(np.array(pil)))
+            if photo:
+                pil = Image.fromarray(remove_streaks(np.array(pil)))
+            warp = perspective_from_lines(np.array(pil)) if kind == KIND_SCAN else None
+            angle = 0.0 if warp else estimate_skew(pil)
+            if warp:
+                pil = pil.transform(pil.size, Image.PERSPECTIVE, warp, resample=Image.BICUBIC, fillcolor=255)
+                rgb_pil = rgb_pil.transform(rgb_pil.size, Image.PERSPECTIVE, warp, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
+            elif angle:
                 pil = pil.rotate(angle, resample=Image.BICUBIC, fillcolor=255)
                 rgb_pil = rgb_pil.rotate(angle, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
             gray = np.array(pil)
+            faded_page = photo and _faded_scan(gray)
             if kind == KIND_SCAN:
                 gray = clean_image(gray)
             h_px, w_px = gray.shape
             sx, sy = page.width / w_px, page.height / h_px
-            edges, line_mask = detect_lines(gray, sx, sy)
+            edges, line_mask = (detect_photo_lines if photo or warp else detect_lines)(gray, sx, sy)
+            found = find_tables(page, edges=edges)
+            if faded_page and sum(len(t.cells) for t in found) < 6:
+                recovered, mask, enhanced = _faint_grid(np.asarray(pil), sx, sy)
+                if recovered:
+                    tables = find_tables(page, edges=recovered)
+                    if sum(len(t.cells) for t in tables) > sum(len(t.cells) for t in found):
+                        edges, line_mask, found, gray = recovered, mask, tables, enhanced
             clean = gray.copy()
             clean[line_mask] = 255
-            found = find_tables(page, edges=edges)
 
             if kind == KIND_SCAN_TEXT:
                 # Dùng lớp chữ có sẵn (nhanh, máy scan đã OCR) nhưng xoay theo ảnh đã làm thẳng
@@ -641,9 +1536,10 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                     for o in cells)]
                 cells_px = [(int(c[0] / sx), int(c[1] / sy), int(c[2] / sx), int(c[3] / sy)) for c in cells]
                 words = []
-                for w in ocr_words(clean, cells_px):
+                for w in ocr_words(clean, cells_px, photo, gray if photo else None):
                     x0, y0, x1, y1 = w["px"]
-                    nw = {"text": w["text"], "x0": x0 * sx, "x1": x1 * sx, "top": y0 * sy, "bottom": y1 * sy}
+                    nw = {"text": w["text"], "x0": x0 * sx, "x1": x1 * sx, "top": y0 * sy, "bottom": y1 * sy,
+                          "doubt": w.get("doubt", False)}
                     if any(o["text"] == nw["text"] and _overlap((nw["x0"], nw["top"], nw["x1"], nw["bottom"]),
                                                               (o["x0"], o["top"], o["x1"], o["bottom"])) > 0.5 for o in words):
                         continue  # chữ trùng
@@ -651,7 +1547,7 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                 height_factor = 1.12
             if drop_stamps:
                 words = drop_colored_words(words, np.array(rgb_pil), sx, sy)
-            estimate_styles(words, clean < 140, sx, sy, height_factor)
+            estimate_styles(words, clean < 140, sx, sy, height_factor, photo)
 
         # Khung viền bao quanh cả trang/vùng chữ không phải bảng -> bỏ, chữ bên trong xử lý như chữ thường
         page_area = page.width * page.height
@@ -659,7 +1555,8 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
         def is_frame_cell(c):
             if (c[2] - c[0]) * (c[3] - c[1]) > 0.25 * page_area:
                 return True
-            return len(group_lines(words_inside(words, c))) >= 6
+            # Ô nhiều dòng chỉ coi là khung viền khi đủ rộng (ô "Tên hàng hóa" nhiều dòng vẫn là ô bảng thật)
+            return (c[2] - c[0]) > 0.5 * page.width and len(group_lines(words_inside(words, c))) >= 6
 
         def is_frame_table(t):
             cells = [c for c in t.cells if c]
@@ -686,7 +1583,7 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
             in_table.update(id(w) for w in words_inside(words, t["bbox"], pad=0.5))
         free_words = [w for w in words if id(w) not in in_table]
         return {
-            "kind": kind, "words": words, "edges": edges, "tables": tables, "raw_tables": raw_tables,
+            "kind": kind, "photo": photo, "words": words, "edges": edges, "tables": tables, "raw_tables": raw_tables,
             "lines": group_lines(free_words), "width": page.width, "height": page.height,
         }
 
@@ -716,11 +1613,6 @@ def cluster(values, tol):
     return out
 
 
-def snap(v, grid, tol):
-    best = min(grid, key=lambda g: abs(g - v)) if grid else None
-    return best if best is not None and abs(best - v) <= tol else None
-
-
 def make_font(words, default_size=10):
     if not words:
         return Font(name="Times New Roman", size=default_size)
@@ -733,27 +1625,67 @@ def make_font(words, default_size=10):
     return Font(name=name, bold=bold, italic=italic, size=size)
 
 
-def segment_value(seg, number_style):
-    text = sanitize_excel_text(" ".join(w["text"] for w in seg))
+def words_value(words, seps, number_style):
+    """Ghép chữ thành giá trị ô, giữ đậm/nghiêng/cỡ chữ từng đoạn. seps[i] = khoảng cách đứng TRƯỚC chữ thứ i."""
+    text = "".join(sep + sanitize_excel_text(w["text"]) for sep, w in zip(seps, words))
     num, fmt = parse_number(text, number_style)
     if num is not None:
-        return num, fmt, make_font(seg)
+        return num, fmt, make_font(words)
     runs = []
-    for w in seg:
+    for sep, w in zip(seps, words):
         sz = max(1.0, min(409.0, float(round(w.get("size", 10) * 2) / 2)))
         style = font_style(w.get("fontname"))[1:] + (sz,)
+        piece = sanitize_excel_text(w["text"])
         if runs and runs[-1][0] == style:
-            runs[-1][1].append(sanitize_excel_text(w["text"]))
+            runs[-1][1] += sep + piece
+        elif runs:
+            runs[-1][1] += sep
+            runs.append([style, piece])
         else:
-            runs.append((style, [sanitize_excel_text(w["text"])]))
+            runs.append([style, sep + piece])
     if len(runs) == 1:
-        return text, None, make_font(seg)
-    name = font_style(seg[0].get("fontname"))[0]
+        return text, None, make_font(words)
+    name = font_style(words[0].get("fontname"))[0]
     rich = CellRichText()
-    for i, ((bold, italic, size), texts) in enumerate(runs):
-        t = " ".join(texts) + (" " if i < len(runs) - 1 else "")
+    for (bold, italic, size), t in runs:
         rich.append(TextBlock(InlineFont(rFont=name, b=bold, i=italic, sz=size), t))
-    return rich, None, make_font(seg)
+    return rich, None, make_font(words)
+
+
+def segments_value(segs, number_style):
+    """Một hay nhiều cụm chữ trên cùng 1 dòng -> 1 ô; khoảng trống giữa các cụm được giữ bằng dấu cách."""
+    words, seps = [], []
+    for seg in segs:
+        for i, w in enumerate(seg):
+            if not words:
+                seps.append("")
+            elif i:
+                seps.append(" ")
+            else:
+                gap = w["x0"] - words[-1]["x1"]
+                seps.append(" " * max(1, min(60, round(gap / (0.25 * max(w.get("size", 10), 1))))))
+            words.append(w)
+    return words_value(words, seps, number_style)
+
+
+def cell_value(lines, cell_width, number_style):
+    """Chữ nhiều dòng trong 1 ô bảng: chỉ xuống dòng ở chỗ bản gốc CỐ Ý xuống dòng (VD "STT" / "(No.)"),
+    còn dòng dài tự tràn thì nối lại để Excel tự ngắt."""
+    words, seps, prev = [], [], None
+    for line in lines:
+        ws_ = [w for seg in line["segments"] for w in seg]
+        for i, w in enumerate(ws_):
+            if not words:
+                seps.append("")
+            elif i:
+                seps.append(" ")
+            else:
+                room = cell_width - (prev[-1]["x1"] - prev[0]["x0"])
+                new_style = {font_style(p.get("fontname")) for p in prev}.isdisjoint(font_style(p.get("fontname")) for p in ws_)
+                seps.append("\n" if new_style or room > (w["x1"] - w["x0"]) + 12 else " ")
+            words.append(w)
+        prev = ws_
+    return words_value(words, seps, number_style)
 
 
 def pt_to_col_width(pt):
@@ -773,8 +1705,79 @@ def has_edge(edges, orient, coord, a, b, tol=2.0):
     return False
 
 
+INDENT_PT = 6.75  # 1 nấc thụt lề của Excel ~ 9 pixel
+START_TOL = 8.0  # chữ bắt đầu lệch đường kẻ cột không quá mức này thì coi như thẳng cột
+
+
+def seg_box(seg):
+    return min(w["x0"] for w in seg), max(w["x1"] for w in seg)
+
+
+def pair_side_by_side(lines):
+    """Hai khối chữ nằm cạnh nhau nhưng lệch nhau vài điểm theo chiều dọc (VD tiêu đề hoá đơn và Ký hiệu/Số)
+    -> đưa về chung 1 hàng Excel, tránh các hàng xen kẽ chồng lên nhau."""
+    pairs = []
+    for i, a in enumerate(lines):
+        for j in range(i + 1, len(lines)):
+            b = lines[j]
+            if b["top"] >= a["bottom"]:
+                break
+            overlap = min(a["bottom"], b["bottom"]) - b["top"]
+            if overlap < 0.25 * min(a["bottom"] - a["top"], b["bottom"] - b["top"]):
+                continue
+            boxes = [seg_box(s) for s in a["segments"]], [seg_box(s) for s in b["segments"]]
+            if any(p[0] < q[1] + 4 and q[0] < p[1] + 4 for p in boxes[0] for q in boxes[1]):
+                continue
+            pairs.append((overlap, i, j))
+    used, out = set(), []
+    for _, i, j in sorted(pairs, key=lambda p: -p[0]):
+        if i in used or j in used:
+            continue
+        used.update((i, j))
+        a, b = lines[i], lines[j]
+        top = (a["top"] + b["top"]) / 2
+        out.append({
+            "top": top,
+            "bottom": top + max(a["bottom"] - a["top"], b["bottom"] - b["top"]),
+            "segments": sorted(a["segments"] + b["segments"], key=lambda s: seg_box(s)[0]),
+        })
+    out += [l for i, l in enumerate(lines) if i not in used]
+    return sorted(out, key=lambda l: l["top"])
+
+
+def centered_segments(lines, c_left, c_right):
+    """id các cụm chữ được căn giữa: giữa trang, hoặc cùng trục giữa với dòng ngay trên/dưới (khối chữ ký, tiêu đề)."""
+    items = [(l["top"], *seg_box(s), s, len(l["segments"])) for l in lines for s in l["segments"]]
+    result = set()
+    for top, x0, x1, seg, n in items:
+        if x0 - c_left <= 15:
+            continue
+        mid = (x0 + x1) / 2
+        near = [o for o in items if o[3] is not seg and abs(o[0] - top) <= 30]
+        same_mid = any(abs((o[1] + o[2]) / 2 - mid) <= 3 and abs(o[1] - x0) > 3 for o in near)
+        same_left = any(abs(o[1] - x0) <= 2 for o in near)
+        page_mid = n == 1 and abs(mid - (c_left + c_right) / 2) <= 0.03 * (c_right - c_left)
+        if same_mid or (page_mid and not same_left):
+            result.add(id(seg))
+    return result
+
+
+def gutter_columns(lines):
+    """Trang KHÔNG có bảng kẻ ô: số vạch cột ít nhất sao cho mọi khoảng trống giữa các cụm chữ đều có 1 vạch."""
+    gaps = sorted(
+        ((seg_box(a)[1], seg_box(b)[0]) for l in lines for a, b in zip(l["segments"], l["segments"][1:])),
+        key=lambda g: g[1],
+    )
+    cuts = []
+    for lo, hi in gaps:
+        if not cuts or cuts[-1] < lo:
+            cuts.append(hi)
+    return cuts
+
+
 def render_pages_to_sheet(ws, pages_data, number_style):
     thin = Side(style="thin", color="000000")
+    doubt_fill = PatternFill("solid", start_color="FFF2CC")  # số OCR đọc chưa chắc chắn
     occupied = {}  # (hàng, cột) -> ô gốc của vùng gộp
     placed = set()
 
@@ -790,9 +1793,10 @@ def render_pages_to_sheet(ws, pages_data, number_style):
             set_safe_cell(cell, f"{base} {extra}".strip())
 
     pages_data = [p for p in pages_data if p["words"]] or pages_data[:1]
+    pages_data = [{**p, "lines": pair_side_by_side(p["lines"])} for p in pages_data]
 
     # Ô bảng có 1 dòng nhưng chữ chia thành nhiều cụm cách xa nhau (VD: "Trọng lượng hàng :    19.965   (Kg)")
-    # -> không gộp ô mà đặt từng cụm vào đúng cột, giữ nguyên căn trái/phải như PDF
+    # -> chia ô theo các cột sẵn có của bảng, giữ nguyên căn trái/phải như PDF
     split_cells = {}
     for pi, p in enumerate(pages_data):
         for t in p["tables"]:
@@ -801,27 +1805,72 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                 if len(ls) == 1 and len(ls[0]["segments"]) >= 2:
                     split_cells[(pi, c)] = ls[0]["segments"]
 
-    # ---- Lưới cột
-    xs = cluster([x for p in pages_data for t in p["tables"] for c in t["cells"] for x in (c[0], c[2])], 1.5)
-    seg_xs = sorted(seg[0]["x0"] for p in pages_data for line in p["lines"] for seg in line["segments"])
-    seg_xs += [seg[0]["x0"] for segs in split_cells.values() for seg in segs]
-    seg_xs.sort()
-    snapped = sorted(xs)
-    for x in seg_xs:
-        if snap(x, snapped, 3.0) is None:
-            snapped.append(x)
-            snapped.sort()
-    xs = snapped
+    # ---- Lưới cột: CHỈ theo đường kẻ dọc của bảng, không bao giờ thêm cột theo vị trí chữ.
+    # Trang không có bảng kẻ ô thì mới chia cột theo khoảng trống giữa các cụm chữ.
+    ANCHOR_TOL = 20.0
+    all_words = [w for p in pages_data for w in p["words"]]
     right = max([p["width"] for p in pages_data] + [0])
-    content_right = max([x for x in xs] + [w["x1"] for p in pages_data for w in p["words"]] + [0])
-    xs = cluster(xs + [min(right, content_right + 5)], 1.5)
+    xs = cluster([x for p in pages_data for t in p["tables"] for c in t["cells"] for x in (c[0], c[2])], 3.0)
+    if len(xs) < 4:
+        xs = cluster(xs + gutter_columns([l for p in pages_data for l in p["lines"]]), 3.0)
+    if all_words:
+        lft = min(w["x0"] for w in all_words)
+        rgt = max(w["x1"] for w in all_words) + 3
+        if right:
+            rgt = min(rgt, right)
+        if not xs or lft < xs[0] - ANCHOR_TOL:
+            xs = [lft] + xs
+        if not xs or rgt > xs[-1] + ANCHOR_TOL:
+            xs = xs + [rgt]
+    xs = sorted(xs)
     if len(xs) < 2:
         xs = [0, right or 595]
+    c_left, c_right = xs[0], xs[-1]
     left = xs[0]
+    ncols = len(xs) - 1
     xs_arr = np.array(xs)
 
     def col_of(x):
         return int(np.abs(xs_arr - x).argmin()) + 1
+
+    def plan_segments(segs, lo, hi, centered):
+        """Chia các cụm chữ của 1 dòng vào các cột lo..hi. Trả về [(các cụm, cột đầu, cột cuối, căn lề, nấc thụt lề)].
+        Hai cụm mà giữa chúng không có đường kẻ cột nào thì nằm chung 1 ô."""
+        groups, starts = [[segs[0]]], [lo]
+        for seg in segs[1:]:
+            x0, x1 = seg_box(seg)
+            prev_x1 = seg_box(groups[-1][-1])[1]
+            cuts = [c for c in range(starts[-1] + 1, hi + 1)
+                    if prev_x1 - 2 <= xs[c - 1] <= x0 + START_TOL and xs[hi] - xs[c - 1] >= x1 - x0]
+            if cuts:
+                groups.append([seg])
+                starts.append(cuts[-1])
+            else:
+                groups[-1].append(seg)
+        plans = []
+        for i, group in enumerate(groups):
+            a, b = starts[i], (starts[i + 1] - 1 if i + 1 < len(starts) else hi)
+            x0, x1 = seg_box(group[0])[0], seg_box(group[-1])[1]
+            if len(group) == 1 and id(group[0]) in centered:
+                # Vùng cột có trục giữa trùng trục giữa của chữ; ưu tiên gộp hết chiều rộng
+                options = [(abs((xs[p - 1] + xs[q]) / 2 - (x0 + x1) / 2), p, q)
+                           for p in range(a, b + 1) for q in range(p, b + 1) if xs[q] - xs[p - 1] >= x1 - x0 + 4]
+                full = [o for o in options if o[1:] == (a, b) and o[0] <= START_TOL]
+                best = full[0] if full else min(options, default=None)
+                if best and best[0] <= 12:
+                    plans.append((group, best[1], best[2], "center", 0))
+                    continue
+                # Không có vùng cột cân đối: đặt đúng vị trí bằng thụt lề từ mép phải nếu mép phải gần hơn
+                if xs[b] - x1 < x0 - xs[a - 1]:
+                    plans.append((group, a, b, "right", int(round(max(xs[b] - x1, 0) / INDENT_PT))))
+                    continue
+            elif xs[b] - x1 <= START_TOL and x0 - xs[a - 1] > max(START_TOL, xs[b] - x1):
+                plans.append((group, a, b, "right", 0))
+                continue
+            c = max([k for k in range(a, b + 1) if xs[k - 1] <= x0 + START_TOL and xs[b] - xs[k - 1] >= x1 - x0], default=a)
+            offset = x0 - xs[c - 1]
+            plans.append((group, c, b, "left", int(round(offset / INDENT_PT)) if offset > START_TOL else 0))
+        return plans
 
     for i in range(len(xs) - 1):
         ws.column_dimensions[get_column_letter(i + 1)].width = pt_to_col_width(xs[i + 1] - xs[i])
@@ -849,22 +1898,6 @@ def render_pages_to_sheet(ws, pages_data, number_style):
         for r, h in heights.items():
             ws.row_dimensions[r].height = round(max(1.0, min(409.0, float(h))), 2)
 
-        # Chữ ngoài bảng
-        for line in pdata["lines"]:
-            r = row_of(line["top"] - 1)
-            for seg in line["segments"]:
-                c = col_of(snap(seg[0]["x0"], xs, 3.0) or seg[0]["x0"])
-                value, fmt, font = segment_value(seg, number_style)
-                cell = target_cell(r, c)
-                if cell.value not in (None, ""):
-                    append_text(cell, str(value))
-                    continue
-                set_safe_cell(cell, value)
-                cell.font = font
-                cell.alignment = Alignment(vertical="top", wrap_text=False)
-                if fmt:
-                    cell.number_format = fmt
-
         # Bảng
         for t in pdata["tables"]:
             for cell_box in t["cells"]:
@@ -884,18 +1917,21 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                 if segs and c2 > c1:
                     for k in area:
                         occupied[k] = ws.cell(row=k[0], column=k[1])
-                    for seg in segs:
-                        c = min(max(col_of(snap(seg[0]["x0"], xs, 3.0) or seg[0]["x0"]), c1), c2)
-                        value, fmt, font = segment_value(seg, number_style)
-                        target = ws.cell(row=r1, column=c)
-                        if target.value not in (None, ""):
-                            append_text(target, str(value))
-                            continue
+                    for group, a, b, align, indent in plan_segments(segs, c1, c2, set()):
+                        value, fmt, font = segments_value(group, number_style)
+                        target = ws.cell(row=r1, column=a)
                         set_safe_cell(target, value)
                         target.font = font
-                        target.alignment = Alignment(vertical="center")
+                        if any(w.get("doubt") for seg in group for w in seg):
+                            target.fill = doubt_fill
+                        target.alignment = Alignment(horizontal=align, vertical="center", indent=indent, shrink_to_fit=True)
                         if fmt:
                             target.number_format = fmt
+                        for rr in range(r1, r2 + 1):
+                            for cc in range(a, b + 1):
+                                occupied[(rr, cc)] = target
+                        if b > a or r2 > r1:
+                            ws.merge_cells(start_row=r1, start_column=a, end_row=r2, end_column=b)
                 else:
                     segs = None
                 cell = ws.cell(row=r1, column=c1)
@@ -906,15 +1942,20 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                 if cw and not segs:
                     lines = group_lines(cw)
                     multi_line = len(lines) > 1
-                    text = text_of(cw)
-                    num, fmt = parse_number(text, number_style)
-                    set_safe_cell(cell, num if num is not None else text)
+                    value, fmt, font = cell_value(lines, x1 - x0, number_style)
+                    set_safe_cell(cell, value)
                     if fmt:
                         cell.number_format = fmt
-                    cell.font = make_font(cw)
+                    cell.font = font
+                    if any(w.get("doubt") for w in cw):
+                        cell.fill = doubt_fill
                     gap_l = min(w["x0"] for w in cw) - x0
                     gap_r = x1 - max(w["x1"] for w in cw)
-                    if abs(gap_l - gap_r) <= max(3, 0.15 * (x1 - x0)):
+                    lefts = [min(w["x0"] for seg in l["segments"] for w in seg) for l in lines]
+                    rights = [max(w["x1"] for seg in l["segments"] for w in seg) for l in lines]
+                    if len(lines) > 1 and max(lefts) - min(lefts) <= 2 and max(rights) - min(rights) > 4:
+                        h_align = "left"  # đoạn văn nhiều dòng thẳng mép trái
+                    elif abs(gap_l - gap_r) <= max(3, (0.25 if pdata.get("photo") else 0.15) * (x1 - x0)):
                         h_align = "center"
                     elif gap_r < gap_l:
                         h_align = "right"
@@ -936,6 +1977,33 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                             right=b_right if cc == c2 else None,
                         )
 
+        # Chữ ngoài bảng: mỗi dòng nằm gọn trong 1 ô gộp ngang (dòng có 2 khối cạnh nhau thì 2 ô),
+        # giữ căn trái / giữa / phải như PDF
+        centered = centered_segments(pdata["lines"], c_left, c_right)
+        for line in pdata["lines"]:
+            r = row_of(line["top"] - 1)
+            for group, c1, c2, align, indent in plan_segments(line["segments"], 1, ncols, centered):
+                value, fmt, font = segments_value(group, number_style)
+                if (r, c1) in occupied or ws.cell(row=r, column=c1).value not in (None, ""):
+                    append_text(target_cell(r, c1), str(value))
+                    continue
+                for cc in range(c1 + 1, c2 + 1):  # không gộp đè lên ô đã có nội dung / ô bảng
+                    if (r, cc) in occupied or ws.cell(row=r, column=cc).value not in (None, ""):
+                        c2 = cc - 1
+                        break
+                cell = ws.cell(row=r, column=c1)
+                set_safe_cell(cell, value)
+                cell.font = font
+                if any(w.get("doubt") for seg in group for w in seg):
+                    cell.fill = doubt_fill
+                cell.alignment = Alignment(horizontal=align, vertical="top", indent=indent, shrink_to_fit=True)
+                if fmt:
+                    cell.number_format = fmt
+                for cc in range(c1, c2 + 1):
+                    occupied[(r, cc)] = cell
+                if c2 > c1:
+                    ws.merge_cells(start_row=r, start_column=c1, end_row=r, end_column=c2)
+
         row_cursor += len(ys)
         if p_index < len(pages_data) - 1:
             page_breaks.append(row_cursor - 1)
@@ -947,7 +2015,7 @@ def render_pages_to_sheet(ws, pages_data, number_style):
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.page_setup.orientation = "landscape" if first["width"] > first["height"] else "portrait"
     ws.page_setup.fitToWidth = 1
-    ws.page_setup.fitToHeight = 0
+    ws.page_setup.fitToHeight = 1 if len(pages_data) == 1 else 0  # 1 trang PDF = đúng 1 trang in
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_margins.left = ws.page_margins.right = round(max(left, 10) / 72, 2)
     ws.page_margins.top = ws.page_margins.bottom = round(max(top_margin or 36, 10) / 72, 2)
@@ -1017,10 +2085,21 @@ def table_to_df(raw, first_row_header):
 
 
 def tables_from_results(page_results, first_row_header):
+    def is_data_row(raw):
+        """Dòng đầu là dữ liệu (STT là số và có thêm con số khác): phần tiếp của bảng trang trước, không có tiêu đề."""
+        row = next((r for r in raw if r and any(clean_cell(c) for c in r)), [])
+        cells = [clean_cell(c) for c in row]
+        return len(cells) >= 3 and re.fullmatch(r"\d{1,4}", cells[0]) and any(
+            WELL_FORMED_NUMBER.match(c) and not re.fullmatch(r"\(\d{1,2}\)", c) for c in cells[2:]) and any(
+            re.search(r"[^\W\d_]", c) for c in cells[1:])
+
     out = []
     for p, pdata in page_results:
-        for raw in pdata["raw_tables"]:
-            df = table_to_df(raw, first_row_header)
+        for i, raw in enumerate(pdata["raw_tables"]):
+            headless = first_row_header and i == 0 and is_data_row(raw)
+            df = table_to_df(raw, first_row_header and not headless)
+            if headless and df is not None and out and out[-1][0] == p - 1 and len(out[-1][1].columns) == len(df.columns):
+                df.columns = out[-1][1].columns
             if df is not None and not df.empty:
                 out.append((p, df))
     return out
@@ -1029,7 +2108,8 @@ def tables_from_results(page_results, first_row_header):
 def merge_continued_tables(tables):
     merged = []
     for page_num, df in tables:
-        if merged and list(merged[-1][1].columns) == list(df.columns):
+        # chỉ nối khi bảng nằm ở trang kế tiếp; hai bảng cùng trang có tiêu đề giống nhau vẫn là hai bảng riêng
+        if merged and int(merged[-1][0].split("-")[-1]) == page_num - 1 and list(merged[-1][1].columns) == list(df.columns):
             prev_pages, prev_df = merged[-1]
             merged[-1] = (f"{prev_pages.split('-')[0]}-{page_num}", pd.concat([prev_df, df], ignore_index=True))
         else:
@@ -1271,7 +2351,9 @@ def _scan_dpi(page):
         area = abs(rect)
         if area > best_area and rect.width > 10 and info.get("width", 0) > 10:
             best_area = area
-            best_dpi = info["width"] / (rect.width / 72.0)
+            # tính theo diện tích để đúng cả khi ảnh được đặt xoay ngang trên trang
+            full = abs(pymupdf.Rect(info["bbox"]))
+            best_dpi = 72.0 * math.sqrt(info["width"] * info["height"] / max(full, 1.0))
     return float(np.clip(best_dpi, 150.0, 300.0))
 
 
@@ -1327,15 +2409,17 @@ def _build_paper_bg(orig, erase_px, rng):
     return paper, noise_std, float(med_bg.mean())
 
 
-def _render_scan_patch(page, r, new_text, x, oy, width, font_path, size, fg_rgb,
-                       blur_override=None, jpeg_quality=88, skew_angle=0.0):
-    """Tạo mảnh ảnh PNG đã xóa chữ cũ, vẽ chữ mới hòa trộn độ mờ + hạt nhiễu + nén JPEG."""
+def _render_scan_patch(page, r, placed, font_path, size, fg_rgb,
+                       blur_override=None, jpeg_quality=88, skew_angle=0.0, ink_only=False, erase_mask=None, cell_bottom=None):
+    """Tạo mảnh ảnh PNG đã xóa chữ cũ, vẽ chữ mới hòa trộn độ mờ + hạt nhiễu + nén JPEG.
+
+    placed: các dòng chữ mới [(chữ, x, đường chân chữ, bề rộng)]; danh sách rỗng = chỉ xoá.
+    Tọa độ tính theo hướng đọc được của chữ (page.rotation hiện tại).
+    """
     erase_rect = (r + (-1.0, -0.8, 1.0, 0.8)) & page.rect
-    if new_text.strip():
-        new_rect = pymupdf.Rect(x - 1.5, oy - size * 1.05, x + width + 1.5, oy + size * 0.4) & page.rect
-        active_rect = erase_rect | new_rect
-    else:
-        active_rect = erase_rect
+    active_rect = pymupdf.Rect(erase_rect)
+    for _, lx, ly, lw in placed:
+        active_rect |= pymupdf.Rect(lx - 1.5, ly - size * 1.05, lx + lw + 1.5, ly + size * 0.4) & page.rect
     work_rect = (active_rect + (-6, -6, 6, 6)) & page.rect
 
     dpi = _scan_dpi(page)
@@ -1363,20 +2447,24 @@ def _render_scan_patch(page, r, new_text, x, oy, width, font_path, size, fg_rgb,
     canvas = orig.astype(np.float32) * (1.0 - alpha_e) + paper.astype(np.float32) * alpha_e
 
     # 2) Vẽ chữ mới dạng raster (supersampling 2x rồi hạ về đúng DPI scan)
-    if new_text.strip():
+    if placed:
         ss = 2
         tmask = Image.new("L", (W * ss, H * ss), 0)
         draw_t = ImageDraw.Draw(tmask)
-        px = (x - work_rect.x0) * zoom * ss
-        py = (oy - work_rect.y0) * zoom * ss
         if font_path:
             pil_font = ImageFont.truetype(font_path, max(8, int(round(size * zoom * ss))))
-            draw_t.text((px, py), new_text, fill=255, font=pil_font, anchor="ls")
         else:
             pil_font = ImageFont.load_default()
-            draw_t.text((px, py - size * zoom * ss * 0.8), new_text, fill=255, font=pil_font)
+        for line_text, lx, ly, _ in placed:
+            px = (lx - work_rect.x0) * zoom * ss
+            py = (ly - work_rect.y0) * zoom * ss
+            if font_path:
+                draw_t.text((px, py), line_text, fill=255, font=pil_font, anchor="ls")
+            else:
+                draw_t.text((px, py - size * zoom * ss * 0.8), line_text, fill=255, font=pil_font)
         if abs(skew_angle) >= 0.08:
-            tmask = tmask.rotate(-skew_angle, resample=Image.BICUBIC, center=(px, py), fillcolor=0)
+            pivot = ((placed[0][1] - work_rect.x0) * zoom * ss, (placed[0][2] - work_rect.y0) * zoom * ss)
+            tmask = tmask.rotate(-skew_angle, resample=Image.BICUBIC, center=pivot, fillcolor=0)
         tmask = tmask.resize((W, H), Image.LANCZOS)
         if blur_r > 0.05:
             tmask = tmask.filter(ImageFilter.GaussianBlur(radius=blur_r))
@@ -1390,6 +2478,13 @@ def _render_scan_patch(page, r, new_text, x, oy, width, font_path, size, fg_rgb,
         ink_alpha = a[:, :, None]
         fg_arr = np.array(fg_rgb, dtype=np.float32) * 255.0
         ink_layer = np.clip(fg_arr + rng.normal(0.0, noise_std * 0.5, size=(H, W, 3)), 0, 255)
+        if ink_only:
+            # Chỉ di chuyển mực, giữ nguyên nền giấy và các đường kẻ tại đích.
+            ink = Image.fromarray(ink_layer.astype(np.uint8))
+            ink.putalpha(Image.fromarray(np.rint(a * 255).astype(np.uint8)))
+            buf = io.BytesIO()
+            ink.save(buf, format="PNG")
+            return work_rect, buf.getvalue(), blur_r
         canvas = canvas * (1.0 - ink_alpha) + ink_layer * ink_alpha
 
     # 3) Cho qua 1 vòng nén JPEG nhẹ để đồng bộ với bản scan
@@ -1409,11 +2504,140 @@ def _render_scan_patch(page, r, new_text, x, oy, width, font_path, size, fg_rgb,
     ImageDraw.Draw(om).rectangle([ax0, ay0, ax1, ay1], fill=255)
     om = om.filter(ImageFilter.GaussianBlur(radius=1.8))
 
+    if erase_mask is not None and not placed:
+        # Chỉ phủ nền giấy lên từng nét chữ cũ và viền khử răng cưa.
+        om = Image.new("L", (W, H))
+        x = round((r.x0 - work_rect.x0) * W / work_rect.width)
+        y = round((r.y0 - work_rect.y0) * H / work_rect.height)
+        mask = erase_mask.resize((max(1, round(r.width * W / work_rect.width)),
+                                  max(1, round(r.height * H / work_rect.height))), Image.BILINEAR)
+        om.paste(mask, (x, y))
+        om = om.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(0.45))
+        if cell_bottom is not None:
+            # Mép làm mềm của vùng xoá không được chạm vào đường kẻ dưới ô.
+            limit = int((cell_bottom - work_rect.y0 - 0.35) * H / work_rect.height)
+            om.paste(0, (0, max(0, min(H, limit)), W, H))
+        comp_img = Image.fromarray(paper)
+
     out_rgba = comp_img.convert("RGBA")
     out_rgba.putalpha(om)
     pbuf = io.BytesIO()
     out_rgba.save(pbuf, format="PNG")
     return work_rect, pbuf.getvalue(), blur_r
+
+
+def _counter_rotate_png(png, rotation):
+    """Trang hiển thị xoay thuận chiều kim đồng hồ nên quay sẵn ảnh ngược lại để khi xem ảnh vẫn đứng."""
+    if not rotation:
+        return png
+    buf = io.BytesIO()
+    Image.open(io.BytesIO(png)).rotate(rotation, expand=True).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _insert_scan_patch(page, work_rect, png):
+    """Dán mảnh ảnh (tọa độ theo hướng đọc) lên trang, đúng chiều kể cả khi trang có góc xoay."""
+    page.insert_image(work_rect * page.derotation_matrix, stream=_counter_rotate_png(png, page.rotation),
+                      overlay=True, keep_proportion=False)
+
+
+def _scan_free_space(page, r):
+    """Đo khoảng trống quanh dòng chữ trên ảnh scan -> (mép trái, mép phải) còn trống trong băng ngang của dòng."""
+    zoom = 150 / 72
+    left, right = page.rect.x0 + 15, page.rect.x1 - 15
+    band = pymupdf.Rect(page.rect.x0, r.y0 + 1, page.rect.x1, r.y1 - 1) & page.rect
+    if band.is_empty:
+        return left, right
+    ink, x_of, _ = _scan_ink(page, band, r, zoom)
+    cols = np.nonzero(ink.sum(axis=0) >= 2)[0]
+    xs = np.array([x_of(c) for c in cols])
+    if xs.size:
+        after, before = xs[xs > r.x1 + 3], xs[xs < r.x0 - 3]
+        if after.size:
+            right = min(right, float(after.min()) - 3)
+        if before.size:
+            left = max(left, float(before.max()) + 3)
+    return left, right
+
+
+def _scan_free_bottom(page, r, x0, x1):
+    """Tọa độ y của nét mực đầu tiên bên dưới dòng chữ, trong khoảng ngang x0..x1."""
+    below = pymupdf.Rect(x0, r.y1 + 2, x1, page.rect.y1) & page.rect
+    if below.is_empty or below.height < 2 or below.width < 2:
+        return page.rect.y1
+    ink, _, y_of = _scan_ink(page, below, r, 150 / 72)
+    rows = np.nonzero(ink.sum(axis=1) >= 3)[0]
+    return y_of(rows[0]) if rows.size else page.rect.y1
+
+
+def _scan_ink(page, clip, r, zoom):
+    """Mặt nạ mực trong vùng clip; ngưỡng lấy giữa nền giấy và nét đậm nhất của dòng chữ r."""
+    def gray(rect):
+        p = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=rect, colorspace=pymupdf.csGRAY)
+        return p, np.frombuffer(p.samples, np.uint8).reshape(p.height, p.width).astype(float)
+
+    _, own = gray((r + (-2, -2, 2, 2)) & page.rect)
+    pix, area = gray(clip)
+    thresh = (float(np.percentile(own, 80)) + float(np.percentile(own, 1))) / 2
+    return area < thresh, (lambda c: (pix.x + c) / zoom), (lambda c: (pix.y + c) / zoom)
+
+
+def _wrap_text(text, font, size, avail):
+    """Ngắt chữ thành các dòng không rộng quá avail; từ quá dài thì cắt theo ký tự."""
+    adv = {ch: font.text_length(ch, fontsize=1) for ch in set(text) | {" "}}
+
+    def width(t):
+        return size * sum(adv[ch] for ch in t)
+
+    out = []
+    for para in text.split("\n"):
+        line = ""
+        for word in para.split():
+            trial = f"{line} {word}" if line else word
+            if width(trial) <= avail:
+                line = trial
+                continue
+            if line:
+                out.append(line)
+            while len(word) > 1 and width(word) > avail:
+                k = 1
+                while width(word[:k + 1]) <= avail:
+                    k += 1
+                out.append(word[:k])
+                word = word[k:]
+            line = word
+        out.append(line)
+    return out
+
+
+LINE_SPACING = 1.2
+
+
+def layout_text(text, font, size, avail, oy, free_bottom, page_bottom):
+    """Xếp chữ mới vào chỗ trống. Trả về (các dòng, cỡ chữ, có thể đè lên phần bên dưới không).
+
+    Thứ tự ưu tiên: giữ nguyên số dòng (thu nhỏ tối đa còn 75%) -> tự xuống dòng -> xuống dòng và báo có thể đè.
+    """
+    def bottom(n, s):
+        return oy + (n - 1) * s * LINE_SPACING + s * 0.25
+
+    paras = text.split("\n")
+    widest = max(font.text_length(p, fontsize=size) for p in paras)
+    scales = [1.0, 0.95, 0.9, 0.85, 0.8, 0.75]
+    fit = min(1.0, avail / widest) if widest > 0 else 1.0
+    if fit >= 0.75:
+        for k in [fit] + [k for k in scales if k < fit]:
+            if len(paras) == 1 or bottom(len(paras), size * k) <= free_bottom:
+                return paras, size * k, False
+    for k in scales:
+        lines = _wrap_text(text, font, size * k, avail)
+        if bottom(len(lines), size * k) <= free_bottom:
+            return lines, size * k, False
+    for k in [0.75, 0.7, 0.65, 0.6, 0.55, 0.5]:
+        lines = _wrap_text(text, font, size * k, avail)
+        if bottom(len(lines), size * k) <= page_bottom:
+            return lines, size * k, True
+    raise PdfUserError("Nội dung mới quá dài, không đủ chỗ trên trang. Hãy rút ngắn chữ hoặc giảm cỡ chữ. File chưa bị thay đổi.")
 
 
 def embedded_font(doc, page, span_font, text):
@@ -1439,6 +2663,13 @@ def color_from_int(c):
     return ((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255
 
 
+class PdfUserError(ValueError):
+    """Lỗi có thông báo tiếng Việt, hiện thẳng cho người dùng được."""
+
+
+PDF_LOCKED_MSG = "File PDF này có mật khẩu nên không mở được. Hãy mở bằng phần mềm đọc PDF, lưu lại bản không có mật khẩu rồi tải lên."
+
+
 def _pdf_page_is_scan(page):
     area = abs(page.rect)
     img_area = 0
@@ -1456,8 +2687,16 @@ def _pdf_page_is_scan(page):
     return True
 
 
+def _upright_rotation(direction):
+    """Góc xoay trang (0/90/180/270) làm chữ có hướng viết này nằm ngang.
+
+    /Rotate quay theo chiều kim đồng hồ; direction tính trong tọa độ gốc (trục y hướng xuống).
+    """
+    return int(round(-math.degrees(math.atan2(direction[1], direction[0])) / 90.0)) * 90 % 360
+
+
 def _visible_spans(page):
-    """Các đoạn chữ NHÌN THẤY (bỏ lớp chữ ẩn của máy scan)."""
+    """Các đoạn chữ NHÌN THẤY (bỏ lớp chữ ẩn của máy scan), tọa độ gốc. "rot": góc xoay trang làm chữ nằm ngang."""
     spans = []
     try:
         traces = page.get_texttrace()
@@ -1467,19 +2706,371 @@ def _visible_spans(page):
     data = page.get_text("dict", flags=_flag("TEXT_PRESERVE_WHITESPACE") | _flag("TEXT_PRESERVE_LIGATURES"))
     for b in data["blocks"]:
         for l in b.get("lines", []):
-            if l.get("dir", (1, 0)) != (1, 0) and tuple(round(v, 3) for v in l.get("dir", (1, 0))) != (1.0, 0.0):
-                continue  # chữ xoay dọc: bỏ qua
+            direction = l.get("dir", (1, 0))
+            if max(abs(v) for v in direction) < 0.9995:
+                continue  # chữ viết xiên (không ngang, không dọc): bỏ qua
+            rot = _upright_rotation(direction)
             for s in l["spans"]:
                 if s["text"].strip():
+                    s["rot"] = rot
                     spans.append(s)
     return spans, bool(invisible_seqnos)
 
 
-def find_target(pdf_bytes, page_no, x, y, ocr_ready=False):
-    """Tìm đoạn chữ tại điểm bấm (tọa độ PDF). Trả về dict mô tả hoặc None."""
+def _segment_at(words, x, y):
+    """Đoạn chữ liền nhau chứa điểm (x, y)."""
+    best = None
+    for l in group_lines(words):
+        for seg in l["segments"]:
+            x0 = min(w["x0"] for w in seg) - 2
+            x1 = max(w["x1"] for w in seg) + 2
+            top = min(w["top"] for w in seg) - 2
+            bottom = max(w["bottom"] for w in seg) + 2
+            if x0 <= x <= x1 and top <= y <= bottom:
+                best = seg
+    return best
+
+
+def _hidden_text_rotation(page, pt):
+    """Góc xoay trang làm lớp chữ ẩn gần điểm bấm (tọa độ gốc) nằm ngang; None nếu không có chữ gần đó."""
+    best, best_dist = None, 30.0
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            r = pymupdf.Rect(l["bbox"])
+            dist = max(r.x0 - pt.x, pt.x - r.x1, r.y0 - pt.y, pt.y - r.y1, 0)
+            if dist < best_dist and any(s["text"].strip() for s in l["spans"]):
+                best, best_dist = l["dir"], dist
+    if best is None:
+        return None
+    return _upright_rotation(best)
+
+
+def _grid_limits(profile, pos):
+    """Hai mép trong của đường kẻ bao quanh điểm bấm, trên ảnh đã chỉnh nghiêng."""
+    dense = np.flatnonzero(profile > 0.52)
+    # Chữ đậm có thể phủ hơn nửa dải đo, nhưng dày hơn nhiều so với đường kẻ.
+    bands = [g for g in np.split(dense, np.flatnonzero(np.diff(dense) > 1) + 1) if 0 < len(g) <= 10]
+    if not bands:
+        return None
+    rules = np.concatenate(bands)
+    before, after = rules[rules < pos], rules[rules > pos]
+    if not before.size or not after.size:
+        return None
+    return int(before[-1]) + 3, int(after[0]) - 2
+
+
+def _check_tone(word, crop):
+    """Phân biệt dấu hỏi và dấu huyền khi nét rời nghiêng rõ từ trái sang phải."""
+    text = word["text"]
+    vowels = "ảẻỉỏủỷ"
+    if not any(ch in vowels for ch in text):
+        return text
+    x0, y0, x1, y1 = word["px"]
+    image = crop[y0:y1, x0:x1] < 140
+    font, _ = system_font("serif", False, False)
+    width = max(font.text_length(text), 1)
+    for i, ch in enumerate(text):
+        if ch not in vowels:
+            continue
+        mid = (font.text_length(text[:i]) + font.text_length(ch)/2) / width * image.shape[1]
+        for a, c, b, d, n, runs in components(image):
+            if c > image.shape[0]*0.2 or d > image.shape[0]*0.42 or d-c < 4:
+                continue
+            if abs((a+b)/2-mid) > image.shape[0]*0.14 or n < 8:
+                continue
+            ys, xs = np.nonzero(image[c:d, a:b])
+            if np.std(xs) > 0 and np.corrcoef(xs, ys)[0, 1] > 0.52:
+                text = text[:i] + "àèìòùỳ"[vowels.index(ch)] + text[i+1:]
+    return text
+
+
+def _joined_letters(words):
+    features = {}
+    offset = 0
+    for word in words:
+        features.update({offset+i: shape for i, shape in word.get("letters", {}).items()})
+        offset += len(word["text"]) + 1
+    return features
+
+
+def _retry_faint_words(crop, words):
+    """Đọc riêng từ bị mất nét, giữ nguyên các từ đã rõ."""
+    for word in words:
+        if word["conf"] >= 65 or not word["text"].isalpha():
+            continue
+        x, y, right, bottom = word["px"]
+        cut = np.pad(crop[y:bottom, x:right], 16, constant_values=255)
+        thick = Image.fromarray(cut).filter(ImageFilter.MinFilter(3))
+        again = tesseract_words(np.asarray(thick), 7, 0, keep_bars=True)
+        if len(again) == 1 and again[0]["conf"] >= max(60, word["conf"]+12):
+            word.update(text=again[0]["text"], conf=again[0]["conf"], doubt=True)
+
+
+def _read_cell_ink(mask, samples=None, store=None, letters=None, gray=None):
+    """OCR riêng phần mực của ô, kể cả dấu gạch và các số ngắn."""
+    h, w = mask.shape
+    if h <= 9 and w >= 1.8 * h and mask.mean() > 0.45:
+        return "-"
+    crop = np.pad(np.where(mask, 0, 255).astype(np.uint8), 14, constant_values=255)
+    glyphs = number_glyphs(crop)
+    config = "-c tessedit_char_whitelist=0123456789.," if glyphs else ""
+    reference = ""
+    if gray is not None and glyphs:
+        # Nét đứt dễ biến một chữ số thành hai. Kiểm tra lại trên ảnh chưa nhị phân.
+        original = np.pad(gray, 14, constant_values=255)
+        raw = tesseract_words(original, 7, 0, config, keep_bars=True)
+        reference = "".join(digits_of(w["text"]) for w in raw if w["conf"] >= 85)
+    for mode in (7, 8):
+        words = tesseract_words(crop, mode, min_conf=0, extra=config, keep_bars=True)
+        text = " ".join(w["text"] for w in words).strip()
+        if glyphs:
+            digits = re.sub(r"\D", "", text)
+            if reference and reference != digits:
+                continue
+            if len(digits) == sum(g[0] == "d" for g in glyphs):
+                values = iter(digits)
+                result = "".join(next(values) if g[0] == "d" else g[0] for g in glyphs)
+                if samples is not None and mode == 7 and min(w["conf"] for w in words) >= 90:
+                    samples.append((glyphs, result))
+                    del samples[:-100]
+                    if store is not None and WELL_FORMED_NUMBER.fullmatch(result):
+                        store.remember([(glyphs, result)])
+                return result
+        elif text:
+            if gray is not None:
+                _retry_faint_words(crop, words)
+                if w < h*0.35 and max(wd["conf"] for wd in words) < 70:
+                    return ""
+            for word in words:
+                corrected = _check_tone(word, crop)
+                if corrected != word["text"]:
+                    word.update(text=corrected, doubt=True)
+            if store is not None:
+                store.letters.process(crop, words, capture=True)
+                if letters is not None:
+                    letters.update(_joined_letters(words))
+            return " ".join(w["text"] for w in words)
+    if reference:
+        return ""
+    # Học mẫu chữ số ngay trong phiên từ các ô có độ tin cậy cao.
+    # Chỉ dùng nếu cả hai lượt OCR đều không đọc đủ số chữ số.
+    if samples and glyphs:
+        bank = learn_digits(samples)
+        if len(bank) == 10 and min(map(len, bank.values())) >= 2:
+            read = [read_digit(g, bank) if g[0] == "d" else (g[0], 1.0) for g in glyphs]
+            if min(score for _, score in read) > 0.4:
+                return "".join(ch for ch, _ in read)
+    if store is not None and glyphs:
+        candidate = match_digits(glyphs, store.load())
+        if WELL_FORMED_NUMBER.fullmatch(candidate):
+            return candidate
+    return ""
+
+
+def _faded_scan(gray):
+    """Nét mực chủ yếu là xám, ít lõi đen so với tổng số điểm có mực."""
+    ink = np.count_nonzero(gray < 200)
+    return bool(ink > gray.size * 0.001 and np.count_nonzero(gray < 55) < ink * 0.30)
+
+
+def _local_contrast(gray):
+    """Cân bằng độ đậm theo vùng nhỏ trên bản sao dành cho OCR."""
+    h, w = gray.shape
+    grid = Image.fromarray(gray).resize((max(1, w//72), max(1, h//72)), Image.BOX)
+    paper = grid.filter(ImageFilter.MaxFilter(3)).resize((w, h), Image.BILINEAR)
+    ink = np.maximum(0, np.asarray(paper, np.float32) - gray)
+    small = Image.fromarray(ink.astype(np.uint8)).resize((max(1, w//6), max(1, h//6)), Image.BOX)
+    peak = small.filter(ImageFilter.MaxFilter(11)).resize((w, h), Image.BILINEAR)
+    scale = np.maximum(40, np.asarray(peak, np.float32)*1.1)
+    return np.clip(255 - 255*np.maximum(ink-6, 0)/scale, 0, 255).astype(np.uint8)
+
+
+def _scan_table_cell(page, point, samples=None, store=None):
+    """None nếu không có lưới, [] nếu ô trống. Giữ mặt nạ mực để không xóa khung."""
+    z = 4
+    clip = pymupdf.Rect(point.x - 190, point.y - 52, point.x + 190, point.y + 52) & page.rect
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(z, z), clip=clip, colorspace=pymupdf.csGRAY)
+    image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+    faded = _faded_scan(np.asarray(image))
+    if faded:
+        # Một ô diễn giải có thể rộng hơn nửa trang, cần thấy cả hai biên.
+        clip.x0 = max(page.rect.x0, point.x-500)
+        clip.x1 = min(page.rect.x1, point.x+500)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(z, z), clip=clip, colorspace=pymupdf.csGRAY)
+        image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+    cx, cy = point.x * z - pix.x, point.y * z - pix.y
+    skew = estimate_skew(image)
+    # Vệt máy quét chạy ngang tuyệt đối dù lưới bị nghiêng. Chỉ bỏ nét mảnh
+    # kéo dài theo trục máy quét, tránh làm mất đường kẻ trên bảng thẳng.
+    if abs(skew) > 0.4:
+        raw = np.array(image)
+        dark = raw < 175
+        thin = dark[2:-2] & ~dark[:-4] & ~dark[4:]
+        streak = thin.mean(axis=1) > 0.24
+        raw[2:-2][streak[:, None] & thin] = 255
+        image = Image.fromarray(raw)
+    flat = image.rotate(skew, center=(cx, cy), resample=Image.BILINEAR, fillcolor=255)
+    gray = np.asarray(flat)
+    if faded:
+        gray = _local_contrast(gray)
+        ink = gray < 205
+    else:
+        ink = gray < max(110, _otsu_threshold(gray) + 12)
+    span = 640 if faded else 140
+    horizontal = _grid_limits(ink[:, max(0, int(cx)-span):int(cx)+span].mean(axis=1), cy)
+    vertical = _grid_limits(ink.mean(axis=0), cx)
+    if not horizontal or not vertical:
+        return None
+    left, right = vertical
+    top, bottom = horizontal
+    if min(right-left, bottom-top) < 14:
+        return []
+    cell = ink[top:bottom, left:right]
+    clean = np.zeros_like(cell)
+    for x0, y0, x1, y1, n, runs in components(cell):
+        if n < 6 or (x1-x0 <= 6 and y1-y0 >= cell.shape[0]*0.9):
+            continue
+        if y1-y0 <= 5 and (y0 < 2 or y1 >= cell.shape[0]-1):
+            continue
+        for row, a, b in runs:
+            clean[row, a:b] = True
+    # Dấu gạch có thể đứng riêng. Hạt bụi nhỏ không được tính là một dòng.
+    if not clean.any():
+        return []
+    if np.count_nonzero(clean.any(axis=0)) < 8 and np.count_nonzero(clean.any(axis=1)) < 10:
+        return []
+    if not any(y1-y0 >= 10 for x0, y0, x1, y1, _, _ in components(clean)):
+        for x0, y0, x1, y1, n, runs in components(clean):
+            if x1-x0 < 8:
+                for row, a, b in runs:
+                    clean[row, a:b] = False
+    # Không lấy các dòng khác trong cùng ô hoặc một cụm cách xa điểm bấm.
+    for axis, pos, gap in ((0, cy-top, 8), (1, cx-left, 32)):
+        indexes = np.flatnonzero(clean.any(axis=1-axis))
+        if not indexes.size:
+            return []
+        groups = np.split(indexes, np.flatnonzero(np.diff(indexes) > gap) + 1)
+        nearest = min(groups, key=lambda g: max(g[0]-pos, pos-g[-1], 0))
+        view = clean if axis == 0 else clean.T
+        view[:nearest[0]] = False
+        view[nearest[-1]+1:] = False
+    ys, xs = np.nonzero(clean)
+    a, b = int(xs.min()), int(xs.max())+1
+    c, d = int(ys.min()), int(ys.max())+1
+    mask = clean[c:d, a:b]
+    letters = {}
+    original = np.asarray(flat)[top+c:top+d, left+a:left+b] if faded else None
+    text = _read_cell_ink(mask, samples, store, letters, original)
+    if not text and mask.size < 24:
+        return []
+    cols = mask.any(axis=0)
+    baseline = d - float(np.percentile(mask[::-1, cols].argmax(axis=0), 30))
+    if text == "-":
+        baseline = (c+d)/2 + (bottom-top)*0.17
+    ox, oy = rotate_point(left+a, top+baseline, cx, cy, -skew)
+    full = Image.new("L", image.size)
+    full.paste(Image.fromarray(clean.astype(np.uint8)*255), (left, top))
+    raw = full.rotate(-skew, center=(cx, cy), resample=Image.BILINEAR)
+    box = raw.getbbox()
+    if not box:
+        return []
+    x0, y0, x1, y1 = box
+    return [dict(text=text, letters=letters, faded=faded, x0=(pix.x+x0)/z, top=(pix.y+y0)/z,
+                 x1=(pix.x+x1)/z, bottom=(pix.y+y1)/z, skew=skew,
+                 cell_origin=((pix.x+ox)/z, (pix.y+oy)/z), cell_width=(b-a)/z,
+                 cell_bottom=(pix.y+bottom)/z if abs(skew) < 0.1 else None,
+                 cell_height=(bottom-top)/z, mask=raw.crop(box))]
+
+
+def _find_scan_segment(page, pt, view_rot, ocr_ready, samples=None, store=None):
+    """Tìm đoạn chữ trên trang scan tại điểm pt (tọa độ gốc), tự nhận hướng chữ.
+
+    Khi trả về, page.rotation được đặt theo hướng chữ nằm ngang và mọi tọa độ tính theo hướng đó.
+    """
+    rot = _hidden_text_rotation(page, pt)
+    if ocr_ready and rot is None:
+        page.set_rotation(0)
+        cell = _scan_table_cell(page, pt, samples, store)
+        if cell is not None:
+            return cell
+    if rot is not None:
+        page.set_rotation(rot)
+        mat = page.rotation_matrix
+        words = []
+        for w in page.get_text("words"):
+            r = pymupdf.Rect(w[:4]) * mat
+            words.append({"text": w[4], "x0": r.x0, "top": r.y0, "x1": r.x1, "bottom": r.y1})
+        p = pt * mat
+        words = [w for w in words if abs((w["top"] + w["bottom"]) / 2 - p.y) < 30]
+        if words:
+            segment = _segment_at(words, p.x, p.y)
+            if segment:
+                return segment
+        if ocr_ready:
+            cell = _scan_table_cell(page, p, samples, store)
+            if cell is not None:
+                return cell
+    if not ocr_ready:
+        return None
+    # Thử hướng đang xem trước, rồi hướng gốc, rồi các hướng còn lại; dừng khi đọc được chữ rõ
+    zoom = 300 / 72
+    best, best_score, best_rot, best_image = None, 0.0, view_rot, None
+    for rot in dict.fromkeys([view_rot, 0, 90, 270, 180]):
+        page.set_rotation(rot)
+        p = pt * page.rotation_matrix
+        clip = pymupdf.Rect(page.rect.x0, p.y - 25, page.rect.x1, p.y + 25) & page.rect
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, colorspace=pymupdf.csGRAY)
+        img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+        faded = _faded_scan(img)
+        variants = [(clean_image(img), pix, zoom)]
+        if faded:
+            variants.append((_local_contrast(img), pix, zoom))
+            # Đọc riêng một dòng gần độ phân giải gốc để phục hồi các từ bị ngắt.
+            native = _scan_dpi(page) / 72
+            line = pymupdf.Rect(clip.x0, p.y-11, clip.x1, p.y+11) & page.rect
+            small = page.get_pixmap(matrix=pymupdf.Matrix(native, native), clip=line, colorspace=pymupdf.csGRAY)
+            pixels = np.frombuffer(small.samples, np.uint8).reshape(small.height, small.width)
+            variants.append((clean_image(pixels), small, native))
+        clear = False
+        for cleaned, raster, scale in variants:
+            words = []
+            for wd in tesseract_words(cleaned, 6, min_conf=30):
+                a, b, c, d = wd["px"]
+                words.append({**wd, "faded": faded, "x0": (raster.x+a)/scale, "top": (raster.y+b)/scale,
+                              "x1": (raster.x+c)/scale, "bottom": (raster.y+d)/scale})
+            seg = _segment_at(words, p.x, p.y) if words else None
+            if not seg:
+                continue
+            chars = [sum(ch.isalnum() for ch in w["text"]) for w in seg]
+            conf = sum(w["conf"] * n for w, n in zip(seg, chars)) / max(sum(chars), 1)
+            score = conf * min(sum(chars), 6)
+            if faded:
+                score += 12 * min(sum(chars), 40)
+                if raster is not pix:
+                    score *= 0.98
+                if any(w["text"].startswith(("#", "(", "|")) for w in seg):
+                    score *= 0.9
+            if score > best_score:
+                best, best_score, best_rot, best_image = seg, score, rot, cleaned
+            clear |= conf >= 70 and sum(chars) >= 3
+        if clear:
+            break
+    page.set_rotation(best_rot)
+    if best and store is not None:
+        store.letters.process(best_image, best, capture=True)
+    return best
+
+
+def find_target(pdf_bytes, page_no, x, y, ocr_ready=False, samples=None, store=None):
+    """Tìm đoạn chữ tại điểm bấm (tọa độ PDF). Trả về dict mô tả hoặc None.
+
+    "bbox" luôn là tọa độ gốc của trang. "rot" là góc xoay làm chữ nằm ngang; "origin" tính theo góc đó.
+    """
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
         page = doc[page_no - 1]
+        view_rot = page.rotation
+        page.set_rotation(0)  # chỉ trên bản mở tạm này, để khung trang khớp với tọa độ gốc
         pt = pymupdf.Point(x, y)
         scan = _pdf_page_is_scan(page)
         if not scan:
@@ -1490,38 +3081,15 @@ def find_target(pdf_bytes, page_no, x, y, ocr_ready=False):
             s = min(hits, key=lambda s: abs(pymupdf.Rect(s["bbox"])))
             bold = bool(s["flags"] & 16) or "bold" in s["font"].lower()
             italic = bool(s["flags"] & 2) or any(k in s["font"].lower() for k in ("italic", "oblique"))
+            page.set_rotation(s["rot"])
             return {
-                "mode": "vector", "page": page_no, "bbox": tuple(s["bbox"]), "origin": tuple(s["origin"]),
-                "text": s["text"], "font": s["font"], "size": round(s["size"], 2), "color": color_from_int(s["color"]),
+                "mode": "vector", "page": page_no, "bbox": tuple(s["bbox"]),
+                "origin": tuple(pymupdf.Point(s["origin"]) * page.rotation_matrix),
+                "text": s["text"], "font": s["font"], "size": round(s["size"], 2), "color": color_from_int(s["color"]), "rot": s["rot"],
                 "bold": bold, "italic": italic, "family": font_family_of(s["font"]),
             }
         # ---- Trang scan: lấy chữ từ lớp chữ ẩn nếu có, không thì OCR quanh điểm bấm
-        words = [
-            {"text": w[4], "x0": w[0], "top": w[1], "x1": w[2], "bottom": w[3]}
-            for w in page.get_text("words")
-        ]
-        words = [w for w in words if abs((w["top"] + w["bottom"]) / 2 - y) < 30]
-        if not words and ocr_ready:
-            zoom = 300 / 72
-            clip = pymupdf.Rect(page.rect.x0, y - 25, page.rect.x1, y + 25) & page.rect
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, colorspace=pymupdf.csGRAY)
-            img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
-            for wd in tesseract_words(clean_image(img), 6, min_conf=30):
-                a, b, c, d = wd["px"]
-                words.append({"text": wd["text"], "x0": clip.x0 + a / zoom, "top": clip.y0 + b / zoom,
-                              "x1": clip.x0 + c / zoom, "bottom": clip.y0 + d / zoom})
-        if not words:
-            return None
-        lines = group_lines(words)
-        best = None
-        for l in lines:
-            for seg in l["segments"]:
-                x0 = min(w["x0"] for w in seg) - 2
-                x1 = max(w["x1"] for w in seg) + 2
-                top = min(w["top"] for w in seg) - 2
-                bottom = max(w["bottom"] for w in seg) + 2
-                if x0 <= x <= x1 and top <= y <= bottom:
-                    best = seg
+        best = _find_scan_segment(page, pt, view_rot, ocr_ready, samples, store)
         if not best:
             return None
         bbox = (min(w["x0"] for w in best), min(w["top"] for w in best), max(w["x1"] for w in best), max(w["bottom"] for w in best))
@@ -1547,10 +3115,10 @@ def find_target(pdf_bytes, page_no, x, y, ocr_ready=False):
         else:
             fg = np.median(arr[lum <= np.percentile(lum, 3)], axis=0) / 255.0
 
-        # Đo góc nghiêng tổng thể của trang scan
-        page_pix = page.get_pixmap(matrix=pymupdf.Matrix(100 / 72, 100 / 72), colorspace=pymupdf.csGRAY)
-        page_pil = Image.frombytes("L", (page_pix.width, page_pix.height), page_pix.samples)
-        skew = estimate_skew(page_pil)
+        skew = best[0].get("skew")
+        if skew is None:
+            page_pix = page.get_pixmap(matrix=pymupdf.Matrix(100 / 72, 100 / 72), colorspace=pymupdf.csGRAY)
+            skew = estimate_skew(Image.frombytes("L", (page_pix.width, page_pix.height), page_pix.samples))
 
         text = " ".join(w["text"] for w in best)
         ink = lum < (lum.max() + lum.min()) / 2
@@ -1558,10 +3126,21 @@ def find_target(pdf_bytes, page_no, x, y, ocr_ready=False):
         cols, rows = np.nonzero(inner.any(axis=0))[0], np.nonzero(inner.any(axis=1))[0]
         ref_font, _ = system_font("serif", False, False)
         unit = ref_font.text_length(text, fontsize=1)
-        if len(cols) and len(rows) and unit > 0:
+        if "mask" in best[0]:
+            cell = best[0]
+            origin = cell["cell_origin"]
+            size = cell["cell_width"] / unit if unit else 0
+            if not text:
+                size = min(cell["cell_height"] * 0.65, r.height * 1.4)
+            elif text == "-" or not 4 <= size <= cell["cell_height"]:
+                size = cell["cell_height"] * 0.65
+        elif len(cols) and len(rows) and unit > 0:
             ox0 = max(pad_x - 3, 0)
             ink_x0 = ring.x0 + (ox0 + cols[0]) / zoom
             ink_w = (cols[-1] - cols[0] + 1) / zoom
+            if best[0].get("faded") and ink_w < r.width * 0.9:
+                # Nhãn đầu dòng có thể quá nhạt so với phần còn lại.
+                ink_x0, ink_w = r.x0, r.width
             size = ink_w / unit
             # đường chân chữ: đáy phổ biến nhất của các cột có mực (chữ có đuôi như g, p, y là thiểu số)
             oy0 = max(pad_y - 3, 0)
@@ -1574,7 +3153,12 @@ def find_target(pdf_bytes, page_no, x, y, ocr_ready=False):
             origin = (bbox[0], bbox[3] - size * 0.22)
         size = max(6.0, min(48.0, round(size * 4) / 4))
         return {
-            "mode": "scan", "page": page_no, "bbox": bbox, "origin": origin,
+            "faded": best[0].get("faded", False),
+            "letters": _joined_letters(best),
+            "cell_bottom": best[0].get("cell_bottom"),
+            "mask": best[0].get("mask"),
+            "mode": "scan", "page": page_no, "bbox": tuple(r * page.derotation_matrix), "origin": origin,
+            "rot": page.rotation,
             "text": text, "font": "", "size": size,
             "color": tuple(float(v) for v in fg), "bg": tuple(float(v) for v in bg),
             "bold": False, "italic": False, "family": "serif", "skew": skew,
@@ -1583,91 +3167,204 @@ def find_target(pdf_bytes, page_no, x, y, ocr_ready=False):
         doc.close()
 
 
+def _preview_layers(page, view_rot, zoom, draw_ink=None):
+    """Nền đã xoá và lớp mực trong suốt cùng hệ tọa độ hiển thị."""
+    def png_url(img):
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    page.set_rotation(view_rot)
+    width, height = page.rect.width, page.rect.height
+    zoom = min(zoom, 3000 / max(width, height))
+    matrix = pymupdf.Matrix(zoom, zoom)
+    bg = page.get_pixmap(matrix=matrix)
+    result = dict(background=png_url(Image.frombytes("RGB", (bg.width, bg.height), bg.samples)),
+                  width=width, height=height, ink=None)
+    if draw_ink:
+        page.set_rotation(0)
+        with pymupdf.open() as blank:
+            layer = blank.new_page(width=page.rect.width, height=page.rect.height)
+            draw_ink(layer)
+            layer.set_rotation(view_rot)
+            scale = min(max(zoom, 2.5), 3500 / max(width, height))
+            pix = layer.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=True)
+            # MuPDF xuất RGBA đã nhân alpha.
+            img = Image.frombytes("RGBa", (pix.width, pix.height), pix.samples)
+            box = img.getchannel("a").getbbox()
+            if box:
+                x, y, right, bottom = box
+                result.update(ink=png_url(img.crop(box).convert("RGBA")),
+                              x=x / scale, y=y / scale,
+                              w=(right - x) / scale, h=(bottom - y) / scale)
+    return result
+
+
+def _write_vector(page, placed, font, size, target, to_raw):
+    page.set_rotation(0)
+    pivot = pymupdf.Point(placed[0][1], placed[0][2])
+    start = pivot * to_raw
+    tw = pymupdf.TextWriter(page.rect)
+    for line, x, y, _ in placed:
+        tw.append(start + (pymupdf.Point(x, y) - pivot), line, font=font, fontsize=size)
+    rot = target.get("rot", 0)
+    tw.write_text(page, color=target["color"], morph=(start, pymupdf.Matrix(rot)) if rot else None)
+
+
 def apply_text_edit(pdf_bytes, target, new_text, size=None, family=None, bold=None, italic=None,
-                    align="auto", scan_blur=None, scan_jpeg=88):
-    """Thay đoạn chữ. Trả về (bytes mới, thông báo font đã dùng)."""
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+                    align="auto", scan_blur=None, scan_jpeg=88, offset=(0, 0), preview_zoom=None):
+    """Dịch theo pt trên trang đang xem. Chế độ xem trước trả về hai lớp ảnh."""
+    with _doc(pdf_bytes) as doc:
+        return _edit_document(doc, target, new_text, size, family, bold, italic, align,
+                              scan_blur, scan_jpeg, offset, preview_zoom)
+
+
+def _edit_document(doc, target, new_text, size, family, bold, italic, align,
+                   scan_blur, scan_jpeg, offset, preview_zoom):
     page = doc[target["page"] - 1]
+    view_rot = page.rotation
+    view_to_raw = page.derotation_matrix
+    dx, dy = map(float, offset)
+    if not (abs(dx) <= page.rect.width and abs(dy) <= page.rect.height):
+        raise PdfUserError("Vị trí chữ nằm ngoài trang.")
+    page.set_rotation(target.get("rot", 0))  # góc làm chữ nằm ngang; trả lại góc xoay cũ trước khi lưu
+    to_upright, to_raw = page.rotation_matrix, page.derotation_matrix
+    page.set_rotation(0)
     r = pymupdf.Rect(target["bbox"])
+    new_text = "\n".join(line.rstrip() for line in new_text.replace("\t", " ").splitlines()).strip("\n")
     size = float(size or target["size"])
     family = family or target["family"]
     bold = target["bold"] if bold is None else bold
     italic = target["italic"] if italic is None else italic
     ox, oy = target["origin"]
+    if target.get("cell_bottom") and "\n" not in new_text:
+        oy = min(oy, target["cell_bottom"] - size*0.24 - 0.55)
 
     # 1) Xoá chữ cũ (xoá thật, không chỉ che) mà không đụng tới ảnh và đường kẻ
     if target["mode"] == "vector":
-        band = pymupdf.Rect(r.x0 + 0.3, oy - target["size"] * 0.65, r.x1 - 0.3, oy - target["size"] * 0.1)
-        page.add_redact_annot(band, fill=False)
+        up = r * to_upright
+        band = pymupdf.Rect(up.x0 + 0.3, oy - target["size"] * 0.65, up.x1 - 0.3, oy - target["size"] * 0.1)
+        page.add_redact_annot(band * to_raw, fill=False)
     else:
         page.add_redact_annot(r, fill=False)  # lớp chữ ẩn (nếu có)
     kwargs = {"images": _flag("PDF_REDACT_IMAGE_NONE")}
     if hasattr(pymupdf, "PDF_REDACT_LINE_ART_NONE"):
         kwargs["graphics"] = pymupdf.PDF_REDACT_LINE_ART_NONE
     page.apply_redactions(**kwargs)
+    page.set_rotation(target.get("rot", 0))  # từ đây tính theo hướng chữ nằm ngang
+    r = r * to_upright
 
     if not new_text.strip():
         if target["mode"] == "scan":
             work_rect, patch_png, _ = _render_scan_patch(
-                page, r, "", ox, oy, 0, None, size, target["color"],
-                blur_override=scan_blur, jpeg_quality=scan_jpeg, skew_angle=target.get("skew", 0.0),
+                page, r, [], None, size, target["color"],
+                blur_override=scan_blur, jpeg_quality=scan_jpeg, skew_angle=target.get("skew", 0.0), erase_mask=target.get("mask"), cell_bottom=target.get("cell_bottom"),
             )
-            page.insert_image(work_rect, stream=patch_png, overlay=True)
+            _insert_scan_patch(page, work_rect, patch_png)
+        if preview_zoom:
+            return _preview_layers(page, view_rot, preview_zoom)
+        page.set_rotation(view_rot)
         out = doc.tobytes(garbage=3, deflate=True)
-        doc.close()
         return out, "Đã xoá chữ"
 
     # 2) Chọn font: font gốc nhúng trong file nếu đủ ký tự, không thì font hệ thống cùng họ
     font, used = None, ""
     if target["mode"] == "vector" and family == target["family"] and bold == target["bold"] and italic == target["italic"]:
-        font = embedded_font(doc, page, target["font"], new_text)
+        font = embedded_font(doc, page, target["font"], new_text.replace("\n", ""))
         if font:
             used = f"font gốc trong file ({target['font'].split('+')[-1]})"
     if font is None:
         font, name = system_font(family, bold, italic)
         used = f"font {name.rsplit('.', 1)[0]}"
 
-    # 3) Cỡ chữ: thu nhỏ nếu chữ mới dài hơn chỗ trống (tối đa còn 75%)
-    width = font.text_length(new_text, fontsize=size)
-    avail = r.width
-    if target["mode"] == "vector":
-        spans, _ = _visible_spans(page)
-        right_limit = min([s["bbox"][0] for s in spans if s["bbox"][0] >= r.x1 - 0.5 and abs(s["origin"][1] - oy) < 2]
-                          + [page.rect.x1 - 15])
-        avail = max(r.width, right_limit - r.x0 - 2)
-    if width > avail:
-        size = max(size * 0.75, size * avail / width)
-        width = font.text_length(new_text, fontsize=size)
-
     is_number = bool(re.fullmatch(r"[\d.,\s()%-]+", target["text"].strip()))
     centered = abs((r.x0 + r.x1) / 2 - page.rect.width / 2) < 4 and r.x0 > page.rect.width * 0.2
     if align == "auto" and centered:
         align = "center"
-    if align == "right" or (align == "auto" and is_number):
-        x = r.x1 - width
-    elif align == "center":
-        x = (r.x0 + r.x1) / 2 - width / 2
+    if align == "auto":
+        align = "right" if is_number else "left"
+
+    # 3) Chỗ trống quanh chữ cũ -> cỡ chữ và cách xuống dòng, không để chữ tràn ra ngoài trang
+    left_edge, right_edge = page.rect.x0 + 15, page.rect.x1 - 15
+    spans = []
+    if target["mode"] == "vector":
+        for s in _visible_spans(page)[0]:
+            if s["rot"] == target.get("rot", 0):
+                spans.append({"bbox": tuple(pymupdf.Rect(s["bbox"]) * to_upright),
+                              "origin": tuple(pymupdf.Point(s["origin"]) * to_upright)})
+        same_line = [s["bbox"] for s in spans if abs(s["origin"][1] - oy) < 2]
+        right_edge = min([b[0] - 2 for b in same_line if b[0] >= r.x1 - 0.5] + [right_edge])
+        left_edge = max([b[2] + 2 for b in same_line if b[2] <= r.x0 + 0.5] + [left_edge])
     else:
-        x = ox
+        left_edge, right_edge = _scan_free_space(page, r)
+    mid = (r.x0 + r.x1) / 2
+    if align == "right":
+        avail = max(r.width, r.x1 - left_edge)
+        avail = min(avail, r.x1 - page.rect.x0 - 2)
+        span_x = (r.x1 - avail, r.x1)
+    elif align == "center":
+        avail = max(r.width, 2 * min(mid - left_edge, right_edge - mid))
+        avail = min(avail, 2 * min(mid - page.rect.x0, page.rect.x1 - mid) - 4)
+        span_x = (mid - avail / 2, mid + avail / 2)
+    else:
+        avail = max(r.width, right_edge - ox)
+        avail = min(avail, page.rect.x1 - ox - 2)
+        span_x = (ox, ox + avail)
+    avail = max(avail, size)
 
-    # 4) Ghi chữ: vector cho PDF thường, raster hòa trộn cho trang scan
+    page_bottom = page.rect.y1 - 10
+    if target["mode"] == "vector":
+        tops = [s["bbox"][1] for s in spans
+                if s["origin"][1] > oy + 2 and s["bbox"][0] < span_x[1] and s["bbox"][2] > span_x[0]]
+        free_bottom = min(tops + [page_bottom])
+    elif "\n" in new_text or font.text_length(new_text, fontsize=size) * 0.75 > avail:
+        free_bottom = min(_scan_free_bottom(page, r, *span_x), page_bottom)
+    else:
+        free_bottom = page_bottom
+    lines, size, overlap = layout_text(new_text, font, size, avail, oy, free_bottom, page_bottom)
+
+    placed = []
+    for i, line in enumerate(lines):
+        if not line:
+            continue
+        w = font.text_length(line, fontsize=size)
+        x = r.x1 - w if align == "right" else (mid - w / 2 if align == "center" else ox)
+        placed.append((line, x, oy + i * size * LINE_SPACING, w))
+    note = f", {len(lines)} dòng" if len(lines) > 1 else ""
+    if overlap:
+        note += ". Lưu ý: chữ mới dài hơn chỗ trống nên có thể đè lên phần bên dưới, hãy xem lại trang hoặc bấm Hoàn tác"
+
+    # Đổi vectơ dịch chuyển từ hướng nhìn sang hướng đọc, bỏ phần tịnh tiến của ma trận.
+    transform = view_to_raw * to_upright
+    delta = pymupdf.Point(dx, dy) * transform - pymupdf.Point(0, 0) * transform
     if target["mode"] == "scan":
-        font_path = system_font_path(family, bold, italic)
-        work_rect, patch_png, used_blur = _render_scan_patch(
-            page, r, new_text, x, oy, width, font_path, size, target["color"],
-            blur_override=scan_blur, jpeg_quality=scan_jpeg, skew_angle=target.get("skew", 0.0),
-        )
-        page.insert_image(work_rect, stream=patch_png, overlay=True)
-        out = doc.tobytes(garbage=3, deflate=True)
-        doc.close()
-        return out, f"Đã sửa (hòa trộn scan, độ mờ {used_blur:.2f}px) bằng {used}, cỡ {size:.1f}"
+        options = dict(blur_override=scan_blur, jpeg_quality=scan_jpeg, skew_angle=target.get("skew", 0.0), erase_mask=target.get("mask"), cell_bottom=target.get("cell_bottom"))
+        separate = bool(preview_zoom or dx or dy or target.get("mask"))
+        rect, png, used_blur = _render_scan_patch(
+            page, r, placed, system_font_path(family, bold, italic), size, target["color"],
+            ink_only=separate, **options)
+        if separate:
+            erase, paper, _ = _render_scan_patch(page, r, [], None, size, target["color"], **options)
+            _insert_scan_patch(page, erase, paper)
 
-    tw = pymupdf.TextWriter(page.rect)
-    tw.append((x, oy), new_text, font=font, fontsize=size)
-    tw.write_text(page, color=target["color"])
-    out = doc.tobytes(garbage=3, deflate=True)
-    doc.close()
-    return out, f"Đã sửa bằng {used}, cỡ {size:.1f}"
+        def draw_ink(dest):
+            dest.set_rotation(target.get("rot", 0))
+            _insert_scan_patch(dest, rect + (delta.x, delta.y, delta.x, delta.y), png)
+
+        msg = f"Đã sửa (hòa trộn scan, độ mờ {used_blur:.2f}px) bằng {used}, cỡ {size:.1f}{note}"
+    else:
+        shifted = [(line, x + delta.x, y + delta.y, w) for line, x, y, w in placed]
+
+        def draw_ink(dest):
+            _write_vector(dest, shifted, font, size, target, to_raw)
+
+        msg = f"Đã sửa bằng {used}, cỡ {size:.1f}{note}"
+
+    if preview_zoom:
+        return _preview_layers(page, view_rot, preview_zoom, draw_ink)
+    draw_ink(page)
+    page.set_rotation(view_rot)
+    return doc.tobytes(garbage=3, deflate=True), msg
 
 
 # ---------------------------------------------------------------------------
@@ -1679,19 +3376,23 @@ def parse_order(text, total):
     for part in text.replace(" ", "").split(","):
         if not part:
             continue
-        if "-" in part:
-            a, b = (int(v) for v in part.split("-", 1))
-            out.extend(range(a, b + 1) if a <= b else range(a, b - 1, -1))
-        else:
-            out.append(int(part))
-    bad = [p for p in out if not 1 <= p <= total]
-    if bad:
-        raise ValueError(f"Trang không tồn tại: {bad}")
+        m = re.fullmatch(r"(\d{1,9})(?:-(\d{1,9}))?", part)
+        if not m:
+            raise PdfUserError(f"Không hiểu “{part}”. Hãy nhập số trang như 1, 3-5.")
+        a, b = int(m[1]), int(m[2] or m[1])
+        bad = next((p for p in (a, b) if not 1 <= p <= total), None)
+        if bad is not None:
+            raise PdfUserError(f"Trang {bad} không tồn tại. File này có {total} trang.")
+        out.extend(range(a, b + 1) if a <= b else range(a, b - 1, -1))
     return out
 
 
 def _doc(b):
-    return pymupdf.open(stream=b, filetype="pdf")
+    doc = pymupdf.open(stream=b, filetype="pdf")
+    if doc.needs_pass:
+        doc.close()
+        raise PdfUserError(PDF_LOCKED_MSG)
+    return doc
 
 
 def _bytes(doc):
@@ -1863,7 +3564,7 @@ def insert_stamp(b, pages, cx, cy, width_pt, png, ratio):
         page = doc[p - 1]
         shown = pymupdf.Rect(cx - width_pt / 2, cy - h / 2, cx + width_pt / 2, cy + h / 2)
         rect = shown * page.derotation_matrix
-        page.insert_image(rect, stream=png, keep_proportion=True, overlay=True, rotate=(-page.rotation) % 360)
+        page.insert_image(rect, stream=_counter_rotate_png(png, page.rotation), keep_proportion=True, overlay=True)
     return _bytes(doc)
 
 
@@ -2167,7 +3868,8 @@ def ui_excel():
                 result = {"mode": mode, "excel": excel, "tables": labeled}
             progress.progress(1.0, text="Xong!")
             n_ocr = sum(1 for _, d in page_results if d["kind"] != KIND_VECTOR)
-            result.update(engine=ENGINE_BASIC, name=uploaded.name, file=base + ".xlsx", scanned=n_ocr)
+            result.update(engine=ENGINE_BASIC, name=uploaded.name, file=base + ".xlsx", scanned=n_ocr,
+                          doubts=[w["text"] for _, d in page_results for w in d["words"] if w.get("doubt")])
             st.session_state["result"] = result
         except Exception as e:
             st.error(f"Lỗi khi xuất Excel ({type(e).__name__}): {e}")
@@ -2187,6 +3889,9 @@ def ui_excel():
                 st.success(f"Đã tìm thấy {len(result['tables'])} bảng, tổng {total_rows} dòng.")
             if result.get("scanned"):
                 st.caption("⚠️ Có trang là ảnh scan — chữ được nhận dạng tự động, hãy dò lại các con số quan trọng.")
+                if result.get("doubts"):
+                    where = "được tô vàng trong Excel" if result["mode"] == MODE_LAYOUT else "cần dò lại"
+                    st.warning(f"Có {len(result['doubts'])} con số đọc chưa chắc chắn ({where}): " + ", ".join(result["doubts"][:30]))
             st.download_button(
                 "⬇️ Tải file Excel (.xlsx)",
                 result["excel"],
@@ -2230,6 +3935,7 @@ def ed_state():
 
 def ed_commit(new_bytes, msg):
     ed = ed_state()
+    ed.pop("last_text", None)
     ed["history"].append(ed["bytes"])
     ed["history"] = ed["history"][-MAX_UNDO:]
     ed["bytes"] = new_bytes
@@ -2262,67 +3968,154 @@ def clicked_point(img, key, b, page_no, width=None):
     return displayed_to_pdf(b, page_no, value["x"], value["y"], value["width"], value["height"])
 
 
+TEXT_PLACER = st_components.declare_component(
+    "text_placer", path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "text_placer"))
+
+
+def _resume_text(ed, last):
+    ed["selection"] = ed.get("selection", 0) + 1
+    ed["target"] = dict(last["target"], resume=True)
+    st.rerun()
+
+
+def _select_text(ed, b, page_no, rx, ry):
+    with st.spinner("Đang tìm chữ..."):
+        ed["target"] = find_target(b, page_no, rx, ry, OCR_READY, ed.setdefault("digit_samples", []), DIGITS)
+    ed["selection"] = ed.get("selection", 0) + 1
+    if not ed["target"]:
+        st.session_state["ed_msg"] = "⚠️ Không thấy chữ ở chỗ vừa bấm. Hãy bấm đúng vào giữa dòng chữ."
+    st.rerun()
+
+
+def _text_placement(b, target, key, zoom, disp_w, options, draft):
+    ed = ed_state()
+    widget = "place_" + key
+    event = st.session_state.get(widget) or {}
+    text = event.get("text", draft.get("text", target["text"]))
+    if event.get("action") == "select":
+        _, raw = displayed_to_pdf(b, target["page"], event["x"], event["y"], 1, 1)
+        _select_text(ed, ed["bytes"], target["page"], *raw)
+    error = ""
+    try:
+        layers = apply_text_edit(b, target, text, preview_zoom=zoom, **options)
+    except PdfUserError as exc:
+        error = str(exc)
+        layers = apply_text_edit(b, target, "", preview_zoom=zoom, **options)
+    dx, dy = event.get("dx", draft.get("dx", 0)), event.get("dy", draft.get("dy", 0))
+    # Streamlit gửi lại giá trị widget khi đổi kiểu chữ. Mỗi lần bấm chỉ áp dụng một lần.
+    token = (widget, event.get("seq"))
+    if not target["text"] and not text.strip():
+        error = "Chưa đọc được nội dung ô này. Nhập chữ mới hoặc chọn Xoá chữ."
+    requested = event.get("action") == "apply" and ed.get("handled_apply") != token
+    if requested:
+        ed["handled_apply"] = token
+    if requested and not error:
+        if layers["ink"]:
+            dx = max(-layers["x"], min(dx, layers["width"] - layers["x"] - layers["w"]))
+            dy = max(-layers["y"], min(dy, layers["height"] - layers["y"] - layers["h"]))
+        else:
+            dx = dy = 0
+        new_b, msg = apply_text_edit(b, target, text, offset=(dx, dy), **options)
+        ed_commit(new_b, ("⚠️ " if "Lưu ý:" in msg else "✅ ") + msg)
+        if layers["ink"]:
+            # Dựng lại từ bản trước lần sửa đầu tiên để không xóa nhầm nội dung ở đích.
+            ed["last_text"] = dict(ver=ed["ver"], source=b, target=target, options=options,
+                                   text=text, dx=dx, dy=dy,
+                                   box=(layers["x"] + dx, layers["y"] + dy,
+                                        layers["w"], layers["h"]))
+        st.rerun()
+    TEXT_PLACER(key=widget, layers=layers, display=disp_w or 640, text=text,
+                dx=dx, dy=dy, seq=event.get("seq", 0), error=error)
+
+
 def ui_edit_text(b, page_no, zoom, doc_hash, disp_w=None):
     ed = ed_state()
-    st.caption("Bấm vào dòng chữ cần sửa trên trang. Chữ mới sẽ được viết đúng chỗ, cùng cỡ, cùng kiểu chữ, cùng màu.")
+    st.caption("Bấm vào dòng cần sửa, nhập nội dung và kéo chữ trong khung xanh. Nhấn Áp dụng để lưu.")
     col_ratio = [4, 2] if (disp_w or 0) >= 850 else [3, 2]
     left, right = st.columns(col_ratio)
     target = ed["target"] if ed["target"] and ed["target"]["page"] == page_no else None
-    with left:
-        img = cached_render(doc_hash, page_no, zoom, b, tuple(target["bbox"]) if target else None)
-        pt = clicked_point(img, f"txt_{page_no}_{ed['ver']}_{disp_w or 'auto'}", b, page_no, width=disp_w)
-        if pt:
-            _, (rx, ry) = pt
-            with st.spinner("Đang tìm chữ..."):
-                found = find_target(b, page_no, rx, ry, OCR_READY)
-            if found:
-                ed["target"] = found
-            else:
-                ed["target"] = None
-                st.session_state["ed_msg"] = "⚠️ Không thấy chữ ở chỗ vừa bấm. Hãy bấm đúng vào giữa dòng chữ."
-            st.rerun()
+    last = ed.get("last_text")
+    if last and last["ver"] != ed["ver"]:
+        ed.pop("last_text")
+        last = None
+    if last and last["target"]["page"] != page_no:
+        last = None
+    if not target:
+        if last and right.button("Di chuyển chữ vừa sửa", key=f"move_{ed['ver']}"):
+            _resume_text(ed, last)
+        with left:
+            img = cached_render(doc_hash, page_no, zoom, b)
+            pt = clicked_point(img, f"txt_{page_no}_{ed['ver']}_{disp_w or 'auto'}", b, page_no, width=disp_w)
+            if pt:
+                if last:
+                    x, y, w, h = last["box"]
+                    px, py = pt[0]
+                    if x-1 <= px <= x+w+1 and y-1 <= py <= y+h+1:
+                        _resume_text(ed, last)
+                _select_text(ed, b, page_no, *pt[1])
+        right.info("👈 Bấm vào một dòng chữ trên trang để sửa.")
+        return
+    draft = last if last and target.get("resume") else {}
+    source = draft.get("source", b)
+    defaults = draft.get("options", {})
     with right:
-        if not target:
-            st.info("👈 Bấm vào một dòng chữ trên trang để sửa.")
-            return
         style = ("đậm " if target["bold"] else "") + ("nghiêng " if target["italic"] else "")
         if target["mode"] == "vector":
             st.markdown(f"**Đang sửa:** font `{target['font'].split('+')[-1]}`, cỡ **{target['size']}**, {style or 'thường'}")
         else:
             st.markdown(f"**Đang sửa (trang scan):** cỡ ước lượng **{target['size']}** — chữ mới tự hòa trộn nền giấy, độ mờ và nhiễu scan")
-        key = f"{page_no}_{target['bbox']}"
-        new_text = st.text_area("Nội dung mới", value=target["text"], key=f"new_{key}", height=90)
+        key = f"{ed['ver']}_{page_no}_{ed.get('selection', 0)}"
+        st.caption("Bấm vào chữ trong khung xanh rồi dùng ← ↑ → ↓ để dịch 1 pt. Giữ Shift để dịch 5 pt hoặc Alt/Option để dịch 0,1 pt. Enter để xuống dòng khi nhập.")
+        if target.get("faded"):
+            st.caption("Bản scan có nét mờ. Hãy đối chiếu với ảnh gốc trước khi áp dụng hoặc lưu mẫu.")
+            with _doc(source) as original:
+                page = original[page_no - 1]
+                page.set_rotation(target["rot"])
+                area = (pymupdf.Rect(target["bbox"]) * page.rotation_matrix + (-4, -3, 4, 3)) & page.rect
+                scale = min(5, 1400 / max(area.width, area.height, 1))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=area)
+                st.image(pix.tobytes("png"), width=max(80, min(pix.width, 450)))
+        if target.get("letters"):
+            with st.expander("Dạy ứng dụng đọc dấu tiếng Việt"):
+                st.caption("Nhập đúng chữ trên bản scan. Nút này chỉ lưu mẫu nét chữ, không sửa PDF.")
+                original = st.text_input("Chữ trên bản gốc", value=target["text"], key=f"learn_{key}")
+                if st.button("Lưu mẫu chữ", key=f"teach_{key}"):
+                    try:
+                        if DIGITS.letters.confirm(target["text"], original, target["letters"]):
+                            st.session_state.pop("page_cache", None)
+                            st.session_state["ed_msg"] = "✅ Đã lưu mẫu chữ tiếng Việt cho các lần nhận dạng sau."
+                            st.rerun()
+                        else:
+                            st.warning("Không lưu được mẫu chữ. Kiểm tra quyền ghi kho OCR.")
+                    except ValueError as exc:
+                        st.warning(str(exc))
         with st.expander("Tùy chỉnh kiểu chữ (thường không cần)"):
-            size = st.number_input("Cỡ chữ", 4.0, 72.0, float(target["size"]), 0.25, key=f"sz_{key}")
-            fam_opt = st.selectbox("Kiểu chữ", ["Giữ như cũ", "Có chân (Times New Roman)", "Không chân (Arial)"], key=f"fam_{key}")
+            size = st.number_input("Cỡ chữ", 4.0, 72.0, min(72.0, max(4.0, float(defaults.get("size", target["size"])))), 0.25, key=f"sz_{key}")
+            fam_opt = st.selectbox("Kiểu chữ", ["Giữ như cũ", "Có chân (Times New Roman)", "Không chân (Arial)"], index=[None, "serif", "sans"].index(defaults.get("family")), key=f"fam_{key}")
             c1, c2 = st.columns(2)
-            bold = c1.checkbox("Đậm", value=target["bold"], key=f"b_{key}")
-            italic = c2.checkbox("Nghiêng", value=target["italic"], key=f"i_{key}")
-            align = st.selectbox("Căn lề", ["Tự động", "Trái", "Giữa", "Phải"], key=f"al_{key}")
+            bold = c1.checkbox("Đậm", value=defaults.get("bold", target["bold"]), key=f"b_{key}")
+            italic = c2.checkbox("Nghiêng", value=defaults.get("italic", target["italic"]), key=f"i_{key}")
+            align = st.selectbox("Căn lề", ["Tự động", "Trái", "Giữa", "Phải"], index=["auto", "left", "center", "right"].index(defaults.get("align", "auto")), key=f"al_{key}")
             scan_blur, scan_jpeg = None, 88
             if target["mode"] == "scan":
-                auto_blur = st.checkbox("Tự đo độ mờ theo bản scan", value=True, key=f"ab_{key}")
+                auto_blur = st.checkbox("Tự đo độ mờ theo bản scan", value=defaults.get("scan_blur") is None, key=f"ab_{key}")
                 if not auto_blur:
-                    scan_blur = st.slider("Độ mờ chữ (px)", 0.0, 1.5, 0.3, 0.05, key=f"sb_{key}")
-                scan_jpeg = st.slider("Chất lượng nén JPEG (thấp hơn = giống scan mờ hơn)", 50, 98, 88, 1, key=f"sj_{key}")
+                    scan_blur = st.slider("Độ mờ chữ (px)", 0.0, 1.5, 0.3 if defaults.get("scan_blur") is None else defaults["scan_blur"], 0.05, key=f"sb_{key}")
+                scan_jpeg = st.slider("Chất lượng nén JPEG (thấp hơn = giống scan mờ hơn)", 50, 98, defaults.get("scan_jpeg", 88), 1, key=f"sj_{key}")
         fam = {"Giữ như cũ": None, "Có chân (Times New Roman)": "serif", "Không chân (Arial)": "sans"}[fam_opt]
         al = {"Tự động": "auto", "Trái": "left", "Giữa": "center", "Phải": "right"}[align]
-        c1, c2, c3 = st.columns(3)
-        if c1.button("✅ Áp dụng", type="primary", width="stretch", key=f"ok_{key}"):
-            with st.spinner("Đang sửa..."):
-                new_b, msg = apply_text_edit(
-                    b, target, new_text, size=size, family=fam, bold=bold, italic=italic,
-                    align=al, scan_blur=scan_blur, scan_jpeg=scan_jpeg,
-                )
-            ed_commit(new_b, "✅ " + msg)
-            st.rerun()
+        c2, c3 = st.columns(2)
         if c2.button("🗑️ Xoá chữ", width="stretch", key=f"del_{key}"):
-            new_b, msg = apply_text_edit(b, target, "", scan_blur=scan_blur, scan_jpeg=scan_jpeg)
+            new_b, msg = apply_text_edit(source, target, "", scan_blur=scan_blur, scan_jpeg=scan_jpeg)
             ed_commit(new_b, "🗑️ " + msg)
             st.rerun()
         if c3.button("Bỏ chọn", width="stretch", key=f"cancel_{key}"):
             ed["target"] = None
             st.rerun()
+    with left:
+        options = dict(size=size, family=fam, bold=bold, italic=italic,
+                       align=al, scan_blur=scan_blur, scan_jpeg=scan_jpeg)
+        _text_placement(source, target, key, zoom, disp_w, options, draft)
 
 
 # ---------------------------------------------------------------------------
@@ -2451,33 +4244,46 @@ def apply_sorter_result(b, value):
     return _bytes(doc)
 
 
+def pages_from_input(text, n):
+    """Đọc ô nhập trang (trống = tất cả). Báo lỗi dễ hiểu và trả về [] nếu nhập sai."""
+    if not text.strip():
+        return list(range(1, n + 1))
+    try:
+        pages = sorted(set(parse_order(text, n)))
+    except PdfUserError as e:
+        st.error(str(e))
+        return []
+    if not pages:
+        st.error("Chưa có số trang nào. Hãy nhập số trang như 1, 3-5.")
+    return pages
+
+
 def ui_pages(b, n, doc_hash):
     st.caption("Nhập số trang cần thao tác, ví dụ `1, 3-5`. Để trống = tất cả trang.")
     c1, c2 = st.columns([2, 3])
     with c1:
+        if st.session_state.pop("pg_sel_clear", False):  # vừa xoá trang: số trang cũ không còn đúng
+            st.session_state["pg_sel"] = ""
         sel_text = st.text_input("Trang", "", key="pg_sel")
-        try:
-            sel = parse_page_range(sel_text, n) if sel_text.strip() else list(range(1, n + 1))
-        except ValueError:
-            st.error("Số trang không hợp lệ.")
-            return
+        sel = pages_from_input(sel_text, n)
         r1, r2, r3 = st.columns(3)
-        if r1.button("↻ Phải 90°", width="stretch"):
+        if r1.button("↻ Phải 90°", width="stretch", disabled=not sel):
             ed_commit(rotate_pages(b, sel, 90), f"Đã xoay {len(sel)} trang")
             st.rerun()
-        if r2.button("↺ Trái 90°", width="stretch"):
+        if r2.button("↺ Trái 90°", width="stretch", disabled=not sel):
             ed_commit(rotate_pages(b, sel, -90), f"Đã xoay {len(sel)} trang")
             st.rerun()
-        if r3.button("⟳ 180°", width="stretch"):
+        if r3.button("⟳ 180°", width="stretch", disabled=not sel):
             ed_commit(rotate_pages(b, sel, 180), f"Đã xoay {len(sel)} trang")
             st.rerun()
-        if st.button("🗑️ Xoá các trang đã chọn", width="stretch", disabled=not sel_text.strip()):
+        if st.button("🗑️ Xoá các trang đã chọn", width="stretch", disabled=not sel or not sel_text.strip()):
             try:
                 ed_commit(delete_pages(b, sel), f"Đã xoá trang {sel_text}")
+                st.session_state["pg_sel_clear"] = True
                 st.rerun()
             except ValueError as e:
                 st.error(str(e))
-        if sel_text.strip():
+        if sel and sel_text.strip():
             st.download_button("📤 Tách các trang đã chọn ra file mới", extract_pages(b, sel),
                                file_name=f"trang_{sel_text.replace(' ', '')}.pdf", mime="application/pdf",
                                width="stretch")
@@ -2691,10 +4497,8 @@ def ui_stamp(b, page_no, zoom, doc_hash, n, disp_w=None):
         pages = [page_no]
         if where == "Nhiều trang":
             txt = st.text_input("Các trang (VD: 1-3, 5)", "", key="stamp_pages")
-            try:
-                pages = parse_page_range(txt, n) if txt.strip() else list(range(1, n + 1))
-            except ValueError:
-                st.error("Số trang không hợp lệ.")
+            pages = pages_from_input(txt, n)
+            if not pages:
                 return
         st.info("👈 Kéo chữ ký/con dấu trên trang bên trái, kéo chấm đỏ ở góc để đổi cỡ, rồi bấm **✅ Đặt vào PDF tại vị trí này**.")
 
@@ -2737,22 +4541,40 @@ def ui_edit():
         st.code("python3 -m pip install pymupdf streamlit-image-coordinates")
         return
     ed = ed_state()
+    counts = DIGITS.counts()
+    letters = DIGITS.letters.counts()
+    if DIGITS.error or DIGITS.letters.error:
+        st.warning("Không truy cập được kho mẫu OCR. Ứng dụng vẫn nhận dạng trong phiên này. "
+                   "Hãy kiểm tra quyền đọc ghi thư mục dữ liệu OCR trên máy chạy ứng dụng.")
+    else:
+        st.caption(f"Kho OCR trên máy • {sum(counts.values())} mẫu số ({len(counts)}/10 chữ số) "
+                   f"và {sum(letters.values())} mẫu chữ tiếng Việt ({len(letters)} ký tự). "
+                   "Dùng lại giữa các file scan khi sửa bảng và chuyển bảng sang Excel.")
     up = st.file_uploader("Tải lên file PDF cần sửa", type=["pdf"], key="edit_up")
     if up is not None:
         src = hashlib.md5(up.getvalue()).hexdigest()
-        if ed["src"] != src:
-            ed.update(bytes=up.getvalue(), name=up.name, src=src, history=[], target=None, stamp_pos=None, ver=ed["ver"] + 1)
+        # Chỉ nạp khi người dùng vừa chọn file mới; file cũ còn nằm trong ô tải lên không được đè lên file ghép
+        is_new_upload = ed.get("upload_id") != up.file_id
+        ed["upload_id"] = up.file_id
+        if is_new_upload and ed["src"] != src:
+            ed.update(bytes=up.getvalue(), name=up.name, src=src, history=[], target=None, stamp_pos=None, digit_samples=[], ver=ed["ver"] + 1)
     if not ed["bytes"]:
         st.info("Tải file PDF lên để sửa chữ, xoay/xoá/sắp xếp trang, chèn chữ ký và con dấu.")
         return
     b = ed["bytes"]
     try:
         n = page_count(b)
+    except PdfUserError as e:
+        st.error(str(e))
+        return
     except Exception:
-        st.error("Không mở được file PDF này (có thể bị hỏng hoặc có mật khẩu).")
+        st.error("Không mở được file PDF này (có thể bị hỏng).")
         return
     doc_hash = hashlib.md5(b).hexdigest()
 
+    st.caption(f"Đang sửa: **{ed['name']}** ({n} trang)")
+    if st.session_state.get("ed_page", 1) > n:  # file mới hoặc file vừa xoá trang có ít trang hơn
+        st.session_state["ed_page"] = n
     c1, c2, c3, c4 = st.columns([2, 2, 2, 3])
     page_no = c1.number_input(f"Trang (1–{n})", 1, n, min(st.session_state.get("ed_page", 1), n), key="ed_page")
     scale_pct = c2.slider("Cỡ hiển thị (%)", 50, 200, 100, 10, key="ed_zoom_pct")
@@ -2788,16 +4610,22 @@ def ui_merge_split():
     files = st.file_uploader("Chọn các file PDF hoặc ảnh (JPG, PNG)", type=["pdf", "png", "jpg", "jpeg"],
                              accept_multiple_files=True, key="merge_up")
     if files:
-        rows = []
+        rows, bad_files = [], []
         for i, f in enumerate(files, start=1):
             try:
-                pages = page_count(file_to_pdf_bytes(f.getvalue(), f.name))
+                pages = str(page_count(file_to_pdf_bytes(f.getvalue(), f.name)))
+            except PdfUserError:
+                pages = "có mật khẩu"
+                bad_files.append(f"**{f.name}** có mật khẩu, hãy lưu lại bản không có mật khẩu")
             except Exception:
                 pages = "lỗi"
+                bad_files.append(f"**{f.name}** không mở được, có thể bị hỏng")
             rows.append({"Thứ tự": i, "Tên file": f.name, "Số trang": pages})
         table = st.data_editor(pd.DataFrame(rows), hide_index=True, width="stretch",
                                disabled=["Tên file", "Số trang"], key="merge_order")
-        if st.button("🔗 Ghép file", type="primary"):
+        if bad_files:
+            st.error("Chưa ghép được: " + "; ".join(bad_files) + ". Hãy bỏ hoặc thay các file này rồi ghép lại.")
+        if st.button("🔗 Ghép file", type="primary", disabled=bool(bad_files)):
             try:
                 order = table.sort_values("Thứ tự").index.tolist()
                 merged = merge_pdfs([file_to_pdf_bytes(files[i].getvalue(), files[i].name) for i in order])
@@ -2811,8 +4639,11 @@ def ui_merge_split():
                                mime="application/pdf", type="primary", width="stretch")
             if c2.button("✏️ Mở file này để sửa tiếp", width="stretch"):
                 ed = ed_state()
-                ed.update(bytes=m, name="file_da_ghep.pdf", src="merged", history=[], target=None, stamp_pos=None,
+                ed.update(bytes=m, name="file_da_ghep.pdf", src="merged", history=[], target=None, stamp_pos=None, digit_samples=[],
                           ver=ed["ver"] + 1)
+                st.session_state["merge_opened"] = True
+                st.rerun()  # vẽ lại tab Sửa PDF với file ghép ngay
+            if st.session_state.pop("merge_opened", False):
                 st.success("Đã mở trong tab **Sửa PDF**.")
 
     st.divider()
@@ -2822,8 +4653,11 @@ def ui_merge_split():
         b = f.getvalue()
         try:
             n = page_count(b)
+        except PdfUserError as e:
+            st.error(str(e))
+            return
         except Exception:
-            st.error("Không mở được file PDF này (có thể bị hỏng hoặc có mật khẩu).")
+            st.error("Không mở được file PDF này (có thể bị hỏng).")
             return
         mode = st.radio("Cách tách", ["Mỗi trang một file", "Theo nhóm trang"], horizontal=True)
         groups = []
