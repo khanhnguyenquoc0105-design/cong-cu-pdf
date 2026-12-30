@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import sys
 import threading
 import time
 from collections import Counter
@@ -25,7 +26,7 @@ from openpyxl.cell.text import InlineFont
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.pagebreak import Break
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 # OCR là tùy chọn: thiếu pytesseract thì app vẫn chạy, chỉ không đọc được trang ảnh scan "trắng chữ"
 try:
@@ -54,7 +55,15 @@ KIND_SCAN_TEXT = "scan_text"  # ảnh scan đã có sẵn lớp chữ (máy scan
 KIND_SCAN = "scan"  # ảnh scan không có chữ -> phải OCR
 
 RENDER_LOCK = threading.Lock()  # thư viện vẽ trang PDF không chạy song song được
-WORKERS = max(1, min(2, (os.cpu_count() or 2)))  # giới hạn 2 luồng để an toàn RAM trên Streamlit Cloud
+CPUS = os.cpu_count() or 2
+# Máy cá nhân: dùng hết nhân CPU. Máy chủ Linux (Streamlit Cloud): giới hạn để an toàn RAM. Có thể tự đặt PDF_TOOL_WORKERS.
+_LOCAL = sys.platform in ("darwin", "win32")
+try:
+    OCR_PROCS = max(1, int(os.environ["PDF_TOOL_WORKERS"]))
+except (KeyError, ValueError):
+    OCR_PROCS = max(2, min(8, CPUS)) if _LOCAL else max(2, min(4, CPUS))
+WORKERS = min(4, OCR_PROCS) if _LOCAL else min(2, OCR_PROCS)  # số trang xử lý cùng lúc
+OCR_POOL = ThreadPoolExecutor(max_workers=OCR_PROCS)  # mọi lượt gọi Tesseract dùng chung, không vượt số nhân CPU
 
 ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
@@ -172,7 +181,7 @@ def find_tables(page, use_text_strategy=False, edges=None):
         edges = visible_edges(page)
     v = [e for e in edges if e["orientation"] == "v"]
     h = [e for e in edges if e["orientation"] == "h"]
-    if not v or not h:
+    if len(v) < 2 or len(h) < 2:
         return []
     return page.find_tables(
         {
@@ -301,16 +310,18 @@ def render_rgb(pdf_bytes, page_index, dpi):
 
 def drop_colored_words(words, rgb, sx, sy):
     """Bỏ chữ nằm trên mực màu (con dấu đỏ, chữ ký xanh): máy scan/OCR hay đọc chúng thành chữ rác."""
-    arr = rgb.astype(np.int16)
-    colorful = (arr.max(axis=2) - arr.min(axis=2)) > 60
-    ink = arr.mean(axis=2) < 170
     keep = []
     for w in words:
         x0, y0 = max(int(w["x0"] / sx), 0), max(int(w["top"] / sy), 0)
         x1, y1 = int(w["x1"] / sx) + 1, int(w["bottom"] / sy) + 1
-        ink_px = ink[y0:y1, x0:x1] | colorful[y0:y1, x0:x1]
+        area = rgb[y0:y1, x0:x1].astype(np.int16)  # chỉ xét vùng của từng chữ, không tính cả trang
+        colorful = (area.max(axis=2) - area.min(axis=2)) > 60 if area.size else np.zeros((0, 0), bool)
+        if not colorful.any():
+            keep.append(w)
+            continue
+        ink_px = (area.mean(axis=2) < 170) | colorful
         n = int(ink_px.sum())
-        if n and colorful[y0:y1, x0:x1][ink_px].mean() > 0.4:
+        if n and colorful[ink_px].mean() > 0.4:
             continue
         keep.append(w)
     return keep
@@ -422,6 +433,34 @@ def flatten_lighting(gray):
     return np.clip(gray.astype(np.float32) * 255.0 / np.maximum(bg, 20), 0, 255).astype(np.uint8)
 
 
+def whiten_tinted_paper(rgb_pil):
+    """Giấy màu (hoá đơn nền hồng, vàng, xanh...): đưa nền về trắng và làm mờ hoa văn chìm cùng tông màu.
+    Trả về (ảnh xám, ảnh màu đã khử màu nền) hoặc None nếu giấy vốn trắng/xám."""
+    small = np.asarray(rgb_pil.resize((max(1, rgb_pil.width // 8), max(1, rgb_pil.height // 8)), Image.BOX), np.float32).reshape(-1, 3)
+    paper = np.median(small, axis=0)
+    if paper.max() - paper.min() < 25 or paper.max() < 150:
+        return None
+    # nền phải thật sự là một màu phủ phần lớn trang, không phải ảnh minh hoạ
+    if (np.abs(small - paper).max(axis=1) < 30).mean() < 0.45:
+        return None
+    k = int(paper.argmax())  # kênh sáng nhất của nền: hoa văn cùng tông gần như biến mất, mực đen vẫn đen
+    gray = np.asarray(rgb_pil.getchannel(k), np.float32) * (255.0 / paper[k])
+    gray = np.clip((gray - 20) * (255.0 / 170.0), 0, 255).astype(np.uint8)
+    luts = [np.clip(np.arange(256) * 255.0 / max(p, 1), 0, 255).astype(np.uint8).tolist() for p in paper]
+    return Image.fromarray(gray), rgb_pil.point(luts[0] + luts[1] + luts[2])
+
+
+def drop_pale_marks(gray):
+    """Giấy màu: chỉ giữ mảng mực có lõi đậm (chữ in); mảnh hoa văn chìm, hạt nhiễu nhạt -> trắng."""
+    out = np.full_like(gray, 255)
+    for x0, y0, x1, y1, n, runs in components(gray < 215):
+        if n < 8 or min(int(gray[r, a:b].min()) for r, a, b in runs) > 95:
+            continue
+        for r, a, b in runs:
+            out[r, a:b] = gray[r, a:b]
+    return out
+
+
 def uneven_lighting(gray):
     """Ảnh chụp: nền giấy tối hoặc chỗ sáng chỗ tối. Bản scan phẳng có nền gần như một màu."""
     small = np.array(Image.fromarray(gray).resize((60, 80), Image.BOX).filter(ImageFilter.MaxFilter(3)), np.float32)
@@ -452,6 +491,25 @@ def remove_streaks(gray):
             a, b = max(0, r - 1), min(h, r + 2)
             img[a:b][thin[a:b]] = 255
     return out
+
+
+def line_ink(gray, broken=False):
+    """(mực để dò đường ngang, mực để dò đường dọc). broken: đường kẻ in chấm/mờ trên giấy màu -> nối liền theo hướng kẻ."""
+    limit = _otsu_threshold(gray)
+    if not broken:
+        ink = gray < limit
+        return ink, ink
+    dark = 255.0 - gray.astype(np.float32)
+    out = []
+    for arr in (dark, dark.T):
+        r = 12
+        total = np.cumsum(np.pad(arr, ((0, 0), (r + 1, r))), axis=1)
+        mean = (total[:, 2 * r + 1:] - total[:, :-2 * r - 1]) / (2 * r + 1)
+        # nét kẻ mảnh: đậm hơn hẳn dải ngay trên hoặc dưới nó (chữ và hoa văn thì cả vùng đều đậm)
+        up, down = np.zeros_like(mean), np.zeros_like(mean)
+        up[8:], down[:-8] = mean[:-8], mean[8:]
+        out.append((mean > 60) & (mean > 2 * np.maximum(up, down)))
+    return out[0], np.ascontiguousarray(out[1].T)
 
 
 def trace_lines(binary, min_run, min_len):
@@ -518,14 +576,14 @@ def _vanishing(lines, cx, cy, size):
     return float(sol[0]), float(sol[1]) / size
 
 
-def perspective_from_lines(gray):
+def perspective_from_lines(gray, broken=False):
     """Hệ số PIL.Image.PERSPECTIVE đưa trang chụp lệch về hình chữ nhật dựa vào đường kẻ bảng.
     None nếu không đủ đường kẻ, hoặc trang vốn đã phẳng (chỉ cần xoay thẳng như bản scan thường)."""
     h, w = gray.shape
-    binary = gray < _otsu_threshold(gray)
+    h_ink, v_ink = line_ink(gray, broken)
     unit = w / 595.0
-    hor = trace_lines(binary, max(int(9 * unit), 12), 60 * unit)
-    ver = trace_lines(np.ascontiguousarray(binary.T), max(int(6 * unit), 10), 20 * unit)
+    hor = trace_lines(h_ink, max(int(9 * unit), 12), 60 * unit)
+    ver = trace_lines(np.ascontiguousarray(v_ink.T), max(int(6 * unit), 10), 20 * unit)
     # đường dọc thật phải gặp đường ngang (nét chữ, mép giấy, vân bàn thì không)
     ver = [v for v in ver if any(l[0] - 9 <= v[2] <= l[1] + 9 and v[0] - 15 <= l[2] + l[3] * (v[2] - (l[0] + l[1]) / 2) <= v[1] + 15
                                  for l in hor)]
@@ -623,12 +681,12 @@ def _faint_grid(gray, sx, sy):
     return edges, mask, enhanced
 
 
-def detect_photo_lines(gray, sx, sy):
+def detect_photo_lines(gray, sx, sy, broken=False):
     """Như detect_lines nhưng cho ảnh chụp: đường kẻ có thể còn hơi nghiêng/cong nên dò theo chuỗi đoạn mực,
     rồi nắn mỗi đường về đúng một tọa độ. Các bảng trên trang dùng chung vạch cột để Excel không sinh cột vụn."""
-    binary = gray < _otsu_threshold(gray)
+    binary, v_ink = line_ink(gray, broken)
     hor = trace_lines(binary, max(int(9 / sx), 12), int(40 / sx))
-    ver = trace_lines(np.ascontiguousarray(binary.T), max(int(5 / sy), 10), int(12 / sy))
+    ver = trace_lines(np.ascontiguousarray(v_ink.T), max(int(5 / sy), 10), int(12 / sy))
 
     def y_at(l, x):
         return l[2] + l[3] * (x - (l[0] + l[1]) / 2)
@@ -674,7 +732,7 @@ def detect_photo_lines(gray, sx, sy):
         top, bottom = [y if d <= tol_y * 1.4 else e * sy for (d, y), e in zip(ends, (v[0], v[1]))]
         if bottom - top > 3:
             edges.append(_line_edge(x, top, x, bottom, "v"))
-    return edges + bridge_gaps(edges), _dilate(mask, 2)
+    return edges + bridge_gaps(edges), _dilate(mask, 4 if broken else 2)
 
 
 def bridge_gaps(edges):
@@ -816,6 +874,9 @@ def fix_ocr_number(text):
 
 
 def tesseract_words(img, psm, min_conf=15, extra="", keep_bars=False):
+    if not isinstance(img, Image.Image):
+        img = Image.fromarray(img)
+    img.format = "BMP"  # chuyển ảnh cho Tesseract không qua nén PNG: nhanh hơn, điểm ảnh giữ nguyên
     data = pytesseract.image_to_data(img, lang="vie", config=f"--oem 1 --psm {psm} {extra}".strip(), output_type=pytesseract.Output.DICT)
     out = []
     for i, text in enumerate(data["text"]):
@@ -856,7 +917,9 @@ def verify_numbers(clean, words):
     h_img, w_img = clean.shape
     votes = [[w["text"]] for w in targets]
     # 2 mức xoá nền: nét mực đậm giữ nguyên, hoa văn nhạt -> trắng; mỗi lượt dùng 1 cỡ ảnh khác nhau
-    for scale, white in ((1.0, 170), (1.5, 200), (0.75, 170)):
+    def read_again(setting):
+        scale, white = setting
+        got = []
         crops = []
         for w in targets:
             x0, y0, x1, y1 = w["px"]
@@ -883,7 +946,12 @@ def verify_numbers(clean, words):
                         found[k].append((wd["px"][0], wd["text"]))
                         break
             for k, items in enumerate(found):
-                votes[start + k].append("".join(t for _, t in sorted(items)))
+                got.append((start + k, "".join(t for _, t in sorted(items))))
+        return got
+
+    for got in OCR_POOL.map(read_again, ((1.0, 170), (1.5, 200), (0.75, 170))):
+        for k, text in got:
+            votes[k].append(text)
     for w, texts in zip(targets, votes):
         good = Counter(t for t in texts if WELL_FORMED_NUMBER.match(t) and is_ocr_number(t))
         best, n = good.most_common(1)[0] if good else (w["text"], 0)
@@ -958,7 +1026,7 @@ def fix_letter_one(word, img, offset=(0, 0)):
         if start is not None:
             if text[-1] in "Il|" and len(text) > 1:
                 text = text[:-1] + "1"
-            elif text[-1] not in "ARIl|1" or x0 + start >= x1 - 1:
+            elif text[-1] not in "ARIFPTYElXKZV|1" or x0 + start >= x1 - 1:
                 text += "1"
                 word["px"] = (word["px"][0], word["px"][1], word["px"][2] + extra // 2, word["px"][3])
     word["text"] = text
@@ -1138,7 +1206,7 @@ def settle_numbers(cells, store=None):
             if n >= 4 and len(best) == sum(g[0] == "d" for g in c["glyphs"]):
                 it = iter(best)
                 samples.append((c["glyphs"], "".join(next(it) if g[0] == "d" else g[0] for g in c["glyphs"])))
-                if len(votes) == 1:
+                if len(votes) == 1 and c.get("keep", True):
                     reliable.append(samples[-1])
     saved = store.load() if store is not None else {}
     if store is not None:
@@ -1207,9 +1275,8 @@ def settle_numbers(cells, store=None):
     return out
 
 
-def photo_cell_words(pieces):
-    """Đọc các ô bảng của trang scan nhiều lần (nhiều cỡ ảnh, làm mượt nét răng cưa, chỉ cho phép chữ số) rồi chốt từng ô.
-    Ô nào các lần đọc không thống nhất thì đánh dấu "doubt" để tô vàng."""
+def _start_cell_reads(pieces, passes):
+    """Ghép các ô thành từng ảnh dọc rồi giao cho OCR_POOL. Trả về hàm lấy kết quả: [các lượt đọc] cho từng ô."""
     gap, batches, height = 30, [[]], 0
     for p in pieces:
         if height + p[0].shape[0] + gap > 20000 and batches[-1]:
@@ -1217,9 +1284,7 @@ def photo_cell_words(pieces):
             height = 0
         batches[-1].append(p)
         height += p[0].shape[0] + gap
-    digits_only = "-c tessedit_char_whitelist=0123456789.,-"
-    passes = [(PHOTO_SCALE, 0, ""), (1.0, 0, ""), (0.75, 1.5, ""), (0.75, 1.5, digits_only), (1.0, 1.5, digits_only), (0.75, 0, digits_only)]
-    all_reads = []  # từng ô: kết quả của mỗi lượt đọc
+    jobs = []
     for batch in batches:
         if not batch:
             continue
@@ -1230,31 +1295,95 @@ def photo_cell_words(pieces):
             spans.append((y, y + crop.shape[0], ox - gap, oy - y))
             y += crop.shape[0] + gap
         smooth = np.array(Image.fromarray(canvas).filter(ImageFilter.GaussianBlur(1.5)))
+        jobs.append((spans, [OCR_POOL.submit(scaled_words, smooth if blur else canvas, scale, 6, 0 if extra else 25, extra)
+                             for scale, blur, extra in passes]))
 
-        def read(setting):
-            scale, blur, extra = setting
-            cells = [[] for _ in batch]
-            for w in scaled_words(smooth if blur else canvas, scale, 6, min_conf=0 if extra else 25, extra=extra):
-                cy = (w["px"][1] + w["px"][3]) / 2
-                k = next((i for i, sp in enumerate(spans) if sp[0] - gap / 2 <= cy <= sp[1] + gap / 2), None)
-                if k is not None:
-                    a, b, c, d = w["px"]
-                    dx, dy = spans[k][2:]
-                    cells[k].append({**w, "px": (a + dx, b + dy, c + dx, d + dy)})
-            return cells
+    def collect():
+        out = []
+        for spans, futures in jobs:
+            per_pass = []
+            for fut in futures:
+                cells = [[] for _ in spans]
+                for w in fut.result():
+                    cy = (w["px"][1] + w["px"][3]) / 2
+                    k = next((i for i, sp in enumerate(spans) if sp[0] - gap / 2 <= cy <= sp[1] + gap / 2), None)
+                    if k is not None:
+                        a, b, c, d = w["px"]
+                        dx, dy = spans[k][2:]
+                        cells[k].append({**w, "px": (a + dx, b + dy, c + dx, d + dy)})
+                per_pass.append(cells)
+            out += list(zip(*per_pass))
+        return out
 
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            all_reads += list(zip(*ex.map(read, passes)))
+    return collect
 
-    infos = []
-    for (crop, ox, oy), reads in zip(pieces, all_reads):
+
+def start_photo_cells(pieces):
+    """Hai lượt đọc đầu (hai cỡ ảnh) cho mọi ô, chạy nền trong lúc đọc phần chữ ngoài bảng."""
+    return _start_cell_reads(pieces, [(1.0, 0, ""), (0.75, 1.5, "")]) if pieces else list
+
+
+def photo_cell_words(pieces, first=None):
+    """Đọc các ô bảng của trang scan nhiều lần (nhiều cỡ ảnh, làm mượt nét răng cưa, chỉ cho phép chữ số) rồi chốt từng ô.
+    Ô rõ chỉ cần hai lượt khớp nhau; chỉ ô còn khó mới đọc thêm, nhờ vậy nhanh hơn nhiều so với đọc sáu lượt mọi ô.
+    Ô nào các lần đọc không thống nhất thì đánh dấu "doubt" để tô vàng."""
+    first_reads = (first or start_photo_cells(pieces))()
+    glyph_list = [number_glyphs(crop) for crop, _, _ in pieces]
+    all_reads, quick, hard_text, hard_number = [None] * len(pieces), set(), [], []
+    for k, ((big, soft), glyphs) in enumerate(zip(first_reads, glyph_list)):
+        t1, t2 = (" ".join(w["text"] for w in tidy_cell(r)) for r in (big, soft))
+        wordy = [sum(ch.isalpha() for ch in t) >= 3 for t in (t1, t2)]
+        if t1 and t1 == t2 and (wordy[0] or (len(t1) >= 2 and t1.isalpha())):
+            all_reads[k] = (soft, big, soft, [], [], [])
+        elif t1 == t2 and glyphs and WELL_FORMED_NUMBER.match(t1) and re.sub(r"\d", "d", t1) == "".join(g[0] for g in glyphs):
+            # hai lượt cùng ra một số, khớp cả số chữ số lẫn dấu chấm/phẩy theo hình; settle_numbers còn so với nét chữ số
+            same = [{**soft[0], "text": t1}]
+            all_reads[k] = (soft, big, soft, same, same, same)
+            if min(w.get("conf", 0) for r in (big, soft) for w in r) >= 90:
+                quick.add(k)
+        elif all(wordy):
+            hard_text.append(k)
+        else:
+            hard_number.append(k)
+    digits_only = "-c tessedit_char_whitelist=0123456789.,-"
+    third = _start_cell_reads([pieces[k] for k in hard_text + hard_number], [(PHOTO_SCALE, 0, "")])
+    digits = _start_cell_reads([pieces[k] for k in hard_number],
+                               [(0.75, 1.5, digits_only), (1.0, 1.5, digits_only), (0.75, 0, digits_only)])
+    for k, (small,) in zip(hard_text + hard_number, third()):
+        all_reads[k] = (small, *first_reads[k], [], [], [])
+    for k, extra in zip(hard_number, digits()):
+        all_reads[k] = (*all_reads[k][:3], *extra)
+
+    infos, keepers = [], quick | set(hard_number)
+    for k, ((crop, ox, oy), reads, glyphs) in enumerate(zip(pieces, all_reads, glyph_list)):
         infos.append({
-            "glyphs": number_glyphs(crop), "column": ox,
+            "keep": k in keepers,  # đủ chắc để lưu làm mẫu chữ số lâu dài
+            "glyphs": glyphs, "column": ox,
             "texts": [" ".join(w["text"] for w in tidy_cell(r)) for r in reads[:3]],
             "digits": ["".join(w["text"] for w in sorted(r, key=lambda w: w["px"][0])) for r in reads[3:]],
         })
     result = []
-    for (crop, ox, oy), reads, info, number in zip(pieces, all_reads, infos, settle_numbers(infos, DIGITS)):
+    numbers = settle_numbers(infos, DIGITS)
+
+    def words_of(k):
+        """Ba lượt đọc thường của ô chữ, đã dọn vết bẩn."""
+        crop, ox, oy = pieces[k]
+        options = []
+        for r in all_reads[k][:3]:
+            words = tidy_cell(r)
+            for w in words:
+                fix_letter_one(w, crop, (ox, oy))
+            options.append(words)
+        return options
+
+    # Ô chữ mà ba lượt đọc khác hẳn nhau hoặc bị sót: đọc riêng thêm một lần, các ô chạy song song
+    plain = {k: words_of(k) for k, number in enumerate(numbers) if not number}
+    retry = {}
+    for k, options in plain.items():
+        texts = [" ".join(w["text"] for w in o) for o in options]
+        if len(set(texts)) == 3 or not all(texts):
+            retry[k] = OCR_POOL.submit(scaled_words, np.pad(pieces[k][0], 30, constant_values=255), PHOTO_SCALE, 6)
+    for k, ((crop, ox, oy), reads, info, number) in enumerate(zip(pieces, all_reads, infos, numbers)):
         if number:
             if info["glyphs"]:
                 boxes = [g[3] for g in info["glyphs"]]
@@ -1264,18 +1393,12 @@ def photo_cell_words(pieces):
                 box = tuple(int(np.median([b[i] for b in boxes])) for i in range(4))
             result.append([{"text": number[0], "px": box, "conf": 90.0, "doubt": number[1]}])
             continue
-        options = []
-        for r in reads[:3]:
-            words = tidy_cell(r)
-            for w in words:
-                fix_letter_one(w, crop, (ox, oy))
-            options.append(words)
+        options = plain[k]
         texts = [" ".join(w["text"] for w in o) for o in options]
-        if len(set(texts)) == 3 or not all(texts):
-            # ô ngắn bị sót hoặc các lần đọc khác nhau: đọc riêng ô đó thêm một lần làm trọng tài
-            single = np.pad(crop, gap, constant_values=255)
+        if k in retry:
+            gap = 30
             again = tidy_cell([{**w, "px": (w["px"][0] + ox - gap, w["px"][1] + oy - gap, w["px"][2] + ox - gap, w["px"][3] + oy - gap)}
-                               for w in scaled_words(single, PHOTO_SCALE, 6)])
+                               for w in retry[k].result()])
             for w in again:
                 fix_letter_one(w, crop, (ox, oy))
             options.append(again)
@@ -1302,10 +1425,21 @@ def photo_cell_words(pieces):
     return result
 
 
+def text_rows(crop):
+    """Khoảng hàng có chữ trong ô cao (hơn 3 dòng); ô thường giữ nguyên."""
+    h = crop.shape[0]
+    if h < 200:
+        return 0, h
+    rows = [(c[1], c[3]) for c in components(crop < 140) if c[3] - c[1] >= 14 and c[4] >= 30 and c[2] - c[0] >= 3]
+    if not rows:
+        return 0, 0
+    return max(0, min(r[0] for r in rows) - 20), min(h, max(r[1] for r in rows) + 20)
+
+
 def photo_page_words(img):
     """Chữ ngoài bảng của ảnh chụp: đọc ở cỡ gọn, bù những chữ bị sót bằng lần đọc ở cỡ lớn, thêm lại dấu chấm đầu dòng."""
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        reads = list(ex.map(lambda sc: scaled_words(img, sc, 3, min_conf=30), (0.75, 0.5, 1.0)))
+    raw_reads = list(OCR_POOL.map(lambda sc: scaled_words(img, sc, 3, min_conf=5), (0.75, 0.5, 1.0)))
+    reads = [[w for w in r if w["conf"] >= 30] for r in raw_reads]
 
     def same_place(a, b):
         w = min(a[2], b[2]) - max(a[0], b[0])
@@ -1315,6 +1449,9 @@ def photo_page_words(img):
     def touches(a, b):
         return min(a[2], b[2]) - max(a[0], b[0]) > 0 and min(a[3], b[3]) - max(a[1], b[1]) > 0.2 * min(a[3] - a[1], b[3] - b[1])
 
+    # mã dài (mã tra cứu, mã cơ quan thuế, địa chỉ web) hay bị chấm điểm thấp: giữ bản đọc khá nhất và đánh dấu để dò
+    long_codes = [w for r in raw_reads for w in r if 5 <= w["conf"] < 30 and len(w["text"]) >= 10
+                  and sum(ch.isalnum() for ch in w["text"]) >= 0.75 * len(w["text"]) and re.search(r"\d|/", w["text"])]
     words = []
     for i, read in enumerate(reads):
         for w in read:
@@ -1322,13 +1459,16 @@ def photo_page_words(img):
                 continue
             votes = [w] + [next((o for o in other if same_place(w["px"], o["px"])), None) for j, other in enumerate(reads) if j != i]
             votes = [v for v in votes if v]
-            if len(votes) == 1 and w["conf"] < 60:
+            if len(votes) == 1 and w["conf"] < 60 and len(w["text"]) < 12:
                 continue  # chỉ một lần đọc thấy và không chắc: vết bẩn
             score = {}
             for v in votes:
                 score[v["text"]] = score.get(v["text"], 0) + v["conf"]
             digits = {v["text"] for v in votes if is_ocr_number(v["text"])}
-            words.append({**w, "text": max(score, key=score.get), "doubt": len(digits) > 1})
+            words.append({**w, "text": max(score, key=score.get), "doubt": len(digits) > 1 or (len(votes) == 1 and w["conf"] < 60)})
+    for w in sorted(long_codes, key=lambda w: -w["conf"]):
+        if not any(touches(w["px"], o["px"]) for o in words):
+            words.append({**w, "doubt": True})
     if not words:
         return words
     em = float(np.median([w["px"][3] - w["px"][1] for w in words]))
@@ -1390,10 +1530,7 @@ def ocr_words(clean, cells_px, photo=False, full=None):
     for x0, y0, x1, y1 in cells_px:
         pad = 0 if full is None else 8  # ảnh còn nguyên đường kẻ (để giữ dấu nặng trên chữ gạch chân) nên che rộng hơn
         page_mask[max(0, y0 - pad):min(h_img, y1 + pad), max(0, x0 - pad):min(w_img, x1 + pad)] = 255  # che vùng bảng khi OCR cả trang
-    raw = [w for w in (photo_page_words(page_mask) if photo else tesseract_words(page_mask, 3)) if not in_cell(w["px"])]
-
-    if photo:
-        verify_numbers(clean, raw)  # số trong bảng có cách đối chiếu riêng (settle_numbers)
+    raw = [] if photo else [w for w in tesseract_words(page_mask, 3) if not in_cell(w["px"])]
     pieces, gap = [], 30
     for x0, y0, x1, y1 in cells_px:
         cy0, cy1 = max(0, y0 + 3), min(h_img, y1 - 2)
@@ -1405,11 +1542,18 @@ def ocr_words(clean, cells_px, photo=False, full=None):
         if dash:
             raw.append({"text": "-", "px": (dash[0] + cx0, dash[1] + cy0, dash[2] + cx0, dash[3] + cy0)})
             continue
-        if crop.size == 0 or (crop < 140).mean() < 0.003:
+        if crop.size and photo:
+            top, bottom = text_rows(crop)  # ô cao mà chỉ có một dòng chữ: cắt sát phần có chữ
+            crop, cy0 = crop[top:bottom], cy0 + top
+        if crop.size == 0 or (crop < 140).mean() < (0.0008 if photo else 0.003):
             continue
         pieces.append((crop, cx0, cy0))
     if photo:
-        for words in photo_cell_words(pieces):
+        first = start_photo_cells(pieces)
+        page_words = [w for w in photo_page_words(page_mask) if not in_cell(w["px"])] if (page_mask < 140).any() else []
+        verify_numbers(clean, page_words)  # số trong bảng có cách đối chiếu riêng (settle_numbers)
+        raw = page_words + raw
+        for words in photo_cell_words(pieces, first):
             raw += words
     elif pieces:
         width = max(p[0].shape[1] for p in pieces) + 2 * gap
@@ -1480,26 +1624,31 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
             dpi = OCR_DPI if kind == KIND_SCAN else 200
             rgb_pil = render_rgb(pdf_bytes, page_no - 1, dpi)
             pil = rgb_pil.convert("L")
+            tinted = whiten_tinted_paper(rgb_pil) if kind == KIND_SCAN else None
+            if tinted:
+                pil, rgb_pil = tinted
+            r, g, b = rgb_pil.split()
+            has_color = max(ImageChops.difference(p, q).getextrema()[1] for p, q in ((r, g), (g, b), (r, b))) > 60
             photo = kind == KIND_SCAN  # mọi trang phải OCR đều đi đường đọc kỹ
-            if photo and uneven_lighting(np.array(pil)):
+            if photo and not tinted and uneven_lighting(np.array(pil)):
                 pil = Image.fromarray(flatten_lighting(np.array(pil)))
             if photo:
                 pil = Image.fromarray(remove_streaks(np.array(pil)))
-            warp = perspective_from_lines(np.array(pil)) if kind == KIND_SCAN else None
+            warp = perspective_from_lines(np.array(pil), bool(tinted)) if kind == KIND_SCAN else None
             angle = 0.0 if warp else estimate_skew(pil)
             if warp:
                 pil = pil.transform(pil.size, Image.PERSPECTIVE, warp, resample=Image.BICUBIC, fillcolor=255)
-                rgb_pil = rgb_pil.transform(rgb_pil.size, Image.PERSPECTIVE, warp, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
+                rgb_pil = rgb_pil if not has_color else rgb_pil.transform(rgb_pil.size, Image.PERSPECTIVE, warp, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
             elif angle:
                 pil = pil.rotate(angle, resample=Image.BICUBIC, fillcolor=255)
-                rgb_pil = rgb_pil.rotate(angle, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
+                rgb_pil = rgb_pil if not has_color else rgb_pil.rotate(angle, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
             gray = np.array(pil)
             faded_page = photo and _faded_scan(gray)
             if kind == KIND_SCAN:
                 gray = clean_image(gray)
             h_px, w_px = gray.shape
             sx, sy = page.width / w_px, page.height / h_px
-            edges, line_mask = (detect_photo_lines if photo or warp else detect_lines)(gray, sx, sy)
+            edges, line_mask = detect_photo_lines(gray, sx, sy, bool(tinted)) if photo or warp else detect_lines(gray, sx, sy)
             found = find_tables(page, edges=edges)
             if faded_page and sum(len(t.cells) for t in found) < 6:
                 recovered, mask, enhanced = _faint_grid(np.asarray(pil), sx, sy)
@@ -1509,6 +1658,8 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                         edges, line_mask, found, gray = recovered, mask, tables, enhanced
             clean = gray.copy()
             clean[line_mask] = 255
+            if tinted:
+                clean = drop_pale_marks(clean)
 
             if kind == KIND_SCAN_TEXT:
                 # Dùng lớp chữ có sẵn (nhanh, máy scan đã OCR) nhưng xoay theo ảnh đã làm thẳng
@@ -1536,7 +1687,7 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                     for o in cells)]
                 cells_px = [(int(c[0] / sx), int(c[1] / sy), int(c[2] / sx), int(c[3] / sy)) for c in cells]
                 words = []
-                for w in ocr_words(clean, cells_px, photo, gray if photo else None):
+                for w in ocr_words(clean, cells_px, photo, gray if photo and not tinted else None):
                     x0, y0, x1, y1 = w["px"]
                     nw = {"text": w["text"], "x0": x0 * sx, "x1": x1 * sx, "top": y0 * sy, "bottom": y1 * sy,
                           "doubt": w.get("doubt", False)}
@@ -1545,7 +1696,12 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                         continue  # chữ trùng
                     words.append(nw)
                 height_factor = 1.12
-            if drop_stamps:
+            if tinted:  # khung hoa văn quanh mép giấy bị đọc thành chữ rời rạc nằm ngoài vùng chữ thật
+                solid = [w for w in words if sum(ch.isalnum() for ch in w["text"]) >= 3]
+                if solid:
+                    lo, hi = min(w["x0"] for w in solid) - 5, max(w["x1"] for w in solid) + 5
+                    words = [w for w in words if len(w["text"]) > 2 or lo <= (w["x0"] + w["x1"]) / 2 <= hi]
+            if drop_stamps and has_color:
                 words = drop_colored_words(words, np.array(rgb_pil), sx, sy)
             estimate_styles(words, clean < 140, sx, sy, height_factor, photo)
 
@@ -1597,7 +1753,26 @@ def _overlap(a, b):
 def table_from_words(t, words):
     raw = []
     for row in t.rows:
-        raw.append([None if c is None else text_of(words_inside(words, c)) for c in row.cells])
+        cells = [None if c is None else text_of(words_inside(words, c)) for c in row.cells]
+        for i, c in enumerate(row.cells):
+            # Ô gộp ngang chứa "nhãn ....... số": đưa từng cụm về đúng cột của nó để số nằm riêng, lọc và cộng được
+            span = i + 1
+            while c is not None and span < len(row.cells) and row.cells[span] is None:
+                span += 1
+            if span - i < 2:
+                continue
+            lines = group_lines(words_inside(words, c))
+            if len(lines) != 1 or len(lines[0]["segments"]) < 2:
+                continue
+            lefts = [next((r.cells[j][0] for r in t.rows if r.cells[j]), None) for j in range(i, span)]
+            slots = {}
+            for seg in lines[0]["segments"]:
+                mid = sum(seg_box(seg)) / 2
+                col = max((j for j, x in enumerate(lefts) if x is not None and x <= mid), default=0)
+                slots.setdefault(col, []).append(sanitize_excel_text(" ".join(w["text"] for w in seg)))
+            for j in range(span - i):
+                cells[i + j] = " ".join(slots[j]) if j in slots else (None if j else "")
+        raw.append(cells)
     return raw
 
 
@@ -3968,8 +4143,127 @@ def clicked_point(img, key, b, page_no, width=None):
     return displayed_to_pdf(b, page_no, value["x"], value["y"], value["width"], value["height"])
 
 
-TEXT_PLACER = st_components.declare_component(
-    "text_placer", path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "text_placer"))
+TEXT_PLACER_HTML = r"""<!doctype html>
+<html lang="vi"><meta charset="utf-8">
+<style>
+body{margin:0;font:14px system-ui;color:var(--text,#333)}
+textarea,button{font:inherit;color:inherit;background:transparent;border:1px solid #9099a6;border-radius:7px;padding:7px}
+textarea{display:block;box-sizing:border-box;width:100%;margin:4px 0;resize:vertical}
+button{cursor:pointer}
+#apply{background:#d92d41;border-color:#d92d41;color:white;font-weight:600}
+nav{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:8px 0}
+#page{position:relative;max-width:100%;user-select:none;cursor:crosshair;overflow:hidden}
+#bg{display:block;width:100%;pointer-events:none}
+#ink{position:absolute;outline:1px dashed #0879db;outline-offset:2px;cursor:grab;touch-action:none}
+#ink:focus{outline:2px solid #0879db}
+#ink:active{cursor:grabbing}
+#ink img{display:block;width:100%;height:100%;pointer-events:none}
+#error{color:#dc4444}
+</style>
+<label for="content">Nội dung mới</label>
+<textarea id="content" rows="2" placeholder="Để trống để xoá chữ"></textarea>
+<nav><button id="apply">Áp dụng</button><button id="reset">Về vị trí gốc</button><output id="status"></output></nav>
+<div id="error" role="alert"></div>
+<div id="page"><img id="bg" alt="" draggable="false">
+<div id="ink" tabindex="0" role="button" aria-label="Kéo chữ hoặc dùng phím mũi tên"><img alt=""></div></div>
+<script>
+const el=id=>document.getElementById(id);
+const page=el('page'), ink=el('ink'), input=el('content');
+let model, dx=0, dy=0, drag, timer, sequence=0;
+function send(type, data){
+  parent.postMessage({isStreamlitMessage:true,type:'streamlit:'+type,...data},'*');
+}
+function report(action, extra={}){
+  clearTimeout(timer);
+  send('setComponentValue',{dataType:'json',value:{
+    action,text:input.value,dx,dy,seq:++sequence,...extra
+  }});
+}
+function place(x,y){
+  const m=model;
+  if(!m.ink) return;
+  dx=Math.max(-m.x,Math.min(m.width-m.w-m.x,x));
+  dy=Math.max(-m.y,Math.min(m.height-m.h-m.y,y));
+  Object.assign(ink.style,{left:100*(m.x+dx)/m.width+'%',top:100*(m.y+dy)/m.height+'%',
+    width:100*m.w/m.width+'%',height:100*m.h/m.height+'%'});
+  el('status').textContent='ΔX '+dx.toFixed(2)+' pt · ΔY '+dy.toFixed(2)+' pt';
+}
+window.addEventListener('message',e=>{
+  if(e.source!==parent || e.data?.type!=='streamlit:render')return;
+  const a=e.data.args;
+  document.body.style.setProperty('--text',e.data.theme?.textColor||'#333');
+  if(!model){
+    input.value=a.text;
+    dx=a.dx;dy=a.dy;sequence=a.seq;
+  }else if(a.text!==input.value || a.seq<sequence)return;
+  model=a.layers;
+  el('error').textContent=a.error;
+  page.style.width=a.display+'px';
+  if(el('bg').src!==model.background)el('bg').src=model.background;
+  ink.hidden=!model.ink;
+  el('reset').disabled=!model.ink;
+  el('status').textContent='';
+  if(model.ink){
+    ink.firstElementChild.src=model.ink;
+    place(dx,dy);
+  }
+});
+input.oninput=()=>{
+  clearTimeout(timer);
+  el('status').textContent='Đang cập nhật…';
+  timer=setTimeout(()=>report('preview'),180);
+};
+ink.onpointerdown=e=>{
+  if(e.button!==0||drag)return;
+  e.preventDefault();
+  ink.focus({preventScroll:true});
+  ink.setPointerCapture(e.pointerId);
+  drag={id:e.pointerId,x:e.clientX,y:e.clientY,dx,dy};
+};
+ink.onpointermove=e=>{
+  if(drag?.id!==e.pointerId)return;
+  const r=page.getBoundingClientRect();
+  place(drag.dx+(e.clientX-drag.x)*model.width/r.width,
+        drag.dy+(e.clientY-drag.y)*model.height/r.height);
+};
+ink.onlostpointercapture=()=>{drag=null};
+ink.onkeydown=e=>{
+  const dir={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+  if(!dir||drag)return;
+  e.preventDefault();
+  const step=e.shiftKey?5:e.altKey?0.1:1;
+  place(dx+step*dir[0],dy+step*dir[1]);
+};
+el('reset').onclick=()=>{place(0,0);ink.focus({preventScroll:true})};
+el('apply').onclick=()=>report('apply');
+page.onclick=e=>{
+  if(e.target!==page)return;
+  const r=page.getBoundingClientRect();
+  report('select',{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height});
+};
+new ResizeObserver(()=>send('setFrameHeight',{height:document.body.offsetHeight+4})).observe(document.body);
+send('componentReady',{apiVersion:1});
+</script></html>"""
+
+
+def text_placer_component():
+    import tempfile
+
+    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_text_placer_v1")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "index.html")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            current_html = f.read()
+    else:
+        current_html = None
+    if current_html != TEXT_PLACER_HTML:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(TEXT_PLACER_HTML)
+    return st_components.declare_component("text_placer", path=folder)
+
+
+TEXT_PLACER = text_placer_component()
 
 
 def _resume_text(ed, last):
