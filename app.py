@@ -20,6 +20,7 @@ import pdfplumber
 import pypdfium2 as pdfium
 import streamlit as st
 import streamlit.components.v1 as st_components
+from openpyxl.comments import Comment
 from openpyxl import Workbook
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
@@ -106,7 +107,54 @@ VN_NUMBER = re.compile(r"^-?\d{1,3}(\.\d{3})+(,\d+)?$|^-?\d+,\d+$|^-?\d+$")
 EN_NUMBER = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$|^-?\d+\.\d+$|^-?\d+$")
 
 
+# Số chỉ có thể hiểu theo một kiểu: 0.56, 14.86, 1,234.5 chắc chắn là dấu chấm thập phân; 1.250 thì chưa biết được.
+def _only_style(dec, sep):
+    return re.compile(rf"^-?(?:0{dec}\d+|\d+{dec}(?:\d{{1,2}}|\d{{4,}})|\d{{4,}}{dec}\d+|\d{{1,3}}(?:{sep}\d{{3}})+{dec}\d+|\d{{1,3}}(?:{sep}\d{{3}}){{2,}})$")
+
+
+ONLY_STYLE = {NUM_VN: _only_style(",", r"\."), NUM_EN: _only_style(r"\.", ",")}
+OTHER_STYLE = {NUM_VN: NUM_EN, NUM_EN: NUM_VN}
+EITHER_STYLE = {NUM_VN: re.compile(r"^-?[1-9]\d{0,2}\.\d{3}$"), NUM_EN: re.compile(r"^-?[1-9]\d{0,2},\d{3}$")}
+CODE_HEADER = re.compile(r"^(s[ốô]?\s*)?(stt|tt|mục|mã|hiệu|ký hiệu|kí hiệu|no\b|ngày)", re.I)
+
+
+class ColumnStyle(str):
+    """Kiểu số đã chọn cho cả một cột. mixed: mẫu số trong cột có thể hiểu hai cách, cần tô vàng để dò lại."""
+    loose = True
+    mixed = None
+
+
+def column_style(texts, number_style, header="", first=False):
+    """Người dùng chọn kiểu Việt Nam nhưng tài liệu viết 0.56 (hoặc ngược lại): nhìn cả cột để chọn đúng dấu thập phân.
+    Cột STT, mục, mã giữ nguyên cách hiểu cũ để 1.1, 1.2 không biến thành số."""
+    if number_style not in OTHER_STYLE or first or CODE_HEADER.match(clean_cell(header)):
+        return number_style
+    other = OTHER_STYLE[number_style]
+    texts = [t.replace(" ", "") for t in texts if isinstance(t, str)]
+    n_other = sum(bool(ONLY_STYLE[other].match(t)) for t in texts)
+    n_own = sum(bool(ONLY_STYLE[number_style].match(t)) for t in texts)
+    n_either = sum(bool(EITHER_STYLE[number_style].match(t)) for t in texts)
+    style = ColumnStyle(other if n_other > n_own and n_other > n_either else number_style)
+    if n_other and n_either:
+        style.mixed = EITHER_STYLE[number_style]
+    return style
+
+
+def ambiguous_number(text, style):
+    mixed = getattr(style, "mixed", None)
+    return bool(mixed and isinstance(text, str) and mixed.match(text.replace(" ", "")))
+
+
 def parse_number(text, number_style):
+    num, fmt = _parse_number(text, number_style)
+    if num is None and getattr(number_style, "loose", False):
+        other = OTHER_STYLE[str(number_style)]
+        if ONLY_STYLE[other].match(text.replace(" ", "")):
+            return _parse_number(text, other)
+    return num, fmt
+
+
+def _parse_number(text, number_style):
     """Trả về (số, định dạng Excel) hoặc (None, None) nếu không phải số."""
     if number_style == NUM_TEXT or not isinstance(text, str):
         return None, None
@@ -733,6 +781,29 @@ def detect_photo_lines(gray, sx, sy, broken=False):
         if bottom - top > 3:
             edges.append(_line_edge(x, top, x, bottom, "v"))
     return edges + bridge_gaps(edges), _dilate(mask, 4 if broken else 2)
+
+
+def lost_corner_cells(tables, has_ink):
+    """Ô ngoài cùng của một hàng bị mất viền (hay gặp ở hàng cuối trang): các ô cùng hàng còn đủ, hàng kề trên/dưới
+    vẫn có ô đó, và trong chỗ trống có chữ -> trả về khung ô để dựng lại, nếu không số trong ô sẽ rơi mất."""
+    lost = []
+    for t in tables:
+        cells = [c for c in t.cells if c]
+        rows = {}
+        for c in cells:
+            rows.setdefault((round(c[1], 1), round(c[3], 1)), []).append(c)
+        for (top, bottom), row in rows.items():
+            for side, end in ((0, min(row)), (2, max(row, key=lambda c: c[2]))):
+                for n in cells:
+                    if min(abs(n[3] - top), abs(n[1] - bottom)) > 1.5 or len(row) < 2:
+                        continue
+                    box = (n[0], top, end[0], bottom) if side == 0 else (end[2], top, n[2], bottom)
+                    if abs(n[2 - side] - box[2 - side]) > 1.5 or box[2] - box[0] < 6:
+                        continue
+                    if any(_overlap(box, c) > 0.05 for c in cells) or box in lost or not has_ink(box):
+                        continue
+                    lost.append(box)
+    return lost
 
 
 def bridge_gaps(edges):
@@ -1656,6 +1727,18 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                     tables = find_tables(page, edges=recovered)
                     if sum(len(t.cells) for t in tables) > sum(len(t.cells) for t in found):
                         edges, line_mask, found, gray = recovered, mask, tables, enhanced
+            if kind == KIND_SCAN:
+                def has_ink(box):
+                    x0, y0, x1, y1 = int(box[0] / sx), int(box[1] / sy), int(box[2] / sx), int(box[3] / sy)
+                    mx, my = max(4, (x1 - x0) // 8), max(4, (y1 - y0) // 8)
+                    return (gray[y0 + my:y1 - my, x0 + mx:x1 - mx] < 140).mean() > 0.01
+
+                lost = lost_corner_cells(found, has_ink) if photo else []
+                if lost:
+                    for x0, y0, x1, y1 in lost:
+                        edges += [_line_edge(x0, y0, x1, y0, "h"), _line_edge(x0, y1, x1, y1, "h"),
+                                  _line_edge(x0, y0, x0, y1, "v"), _line_edge(x1, y0, x1, y1, "v")]
+                    found = find_tables(page, edges=edges)
             clean = gray.copy()
             clean[line_mask] = 255
             if tinted:
@@ -1735,8 +1818,9 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                 continue
             tables.append({"bbox": bbox, "cells": cells})
         in_table = set()
-        for t in tables:
-            in_table.update(id(w) for w in words_inside(words, t["bbox"], pad=0.5))
+        for t in tables:  # chữ nằm trong vùng bảng mà không thuộc ô nào vẫn phải giữ lại như chữ thường
+            for c in t["cells"]:
+                in_table.update(id(w) for w in words_inside(words, c))
         free_words = [w for w in words if id(w) not in in_table]
         return {
             "kind": kind, "photo": photo, "words": words, "edges": edges, "tables": tables, "raw_tables": raw_tables,
@@ -1950,6 +2034,93 @@ def gutter_columns(lines):
     return cuts
 
 
+PAGE_NUMBER = re.compile(r"^(trang|page)?[\s\-–]*\d{1,3}([\s\-–]*|\s*(/|of)\s*\d{1,3})$", re.I)
+
+
+def join_pages(pages):
+    """Gộp nhiều trang vào một sheet: bảng chạy tiếp sang trang sau được đưa về đúng vạch cột của trang trước
+    (mỗi trang scan bị xê dịch vài điểm) và đánh dấu "joined" để nối liền, không chừa hàng trống."""
+    def columns(t):
+        return cluster([x for c in t["cells"] for x in (c[0], c[2])], 3.0)
+
+    def text(l):
+        return " ".join(w["text"] for s in l["segments"] for w in s)
+
+    out = []
+    for p in pages:
+        p = dict(p)
+        prev = out[-1] if out else None
+        if prev and prev["tables"] and p["tables"]:
+            last = max(prev["tables"], key=lambda t: t["bbox"][3])
+            first = min(p["tables"], key=lambda t: t["bbox"][1])
+            old, new = columns(first), columns(last)
+            if len(old) == len(new) >= 3 and max(abs(a - b) for a, b in zip(old, new)) <= 15:
+                def move(x):
+                    if x <= old[0]:
+                        return x + new[0] - old[0]
+                    return x + new[-1] - old[-1] if x >= old[-1] else float(np.interp(x, old, new))
+
+                def shift(w):
+                    mid = (w["x0"] + w["x1"]) / 2
+                    d = move(mid) - mid
+                    return {**w, "x0": w["x0"] + d, "x1": w["x1"] + d}
+
+                moved = {id(w): shift(w) for w in p["words"]}
+                same = {}
+                p["words"] = list(moved.values())
+                p["lines"] = [{**l, "segments": [[moved.get(id(w)) or same.setdefault(id(w), shift(w)) for w in s]
+                                                 for s in l["segments"]]} for l in p["lines"]]
+                p["edges"] = [{**e, "x0": move(e["x0"]), "x1": move(e["x1"])} for e in p["edges"]]
+                p["tables"] = [{**t, "bbox": (move(t["bbox"][0]), t["bbox"][1], move(t["bbox"][2]), t["bbox"][3]),
+                                "cells": [(move(c[0]), c[1], move(c[2]), c[3]) for c in t["cells"]]} for t in p["tables"]]
+                below = [l for l in prev["lines"] if l["bottom"] > last["bbox"][3] + 2]
+                above = [l for l in p["lines"] if l["top"] < first["bbox"][1] - 2]
+                if all(PAGE_NUMBER.match(text(l)) for l in below + above):  # giữa hai phần bảng chỉ có số trang
+                    prev["lines"] = [l for l in prev["lines"] if not any(l is b for b in below)]
+                    p["lines"] = [l for l in p["lines"] if not any(l is a for a in above)]
+                    p["joined"] = True
+        out.append(p)
+    return out
+
+
+def number_styles(pages, number_style):
+    """Kiểu số cho từng cột của từng bảng, và cho chữ ngoài bảng (dòng Tổng nằm dưới bảng...).
+    Trả về ({(trang, ô): kiểu}, kiểu ngoài bảng)."""
+    chains, result = [], {}
+    for pi, p in enumerate(pages):
+        order = sorted(range(len(p["tables"])), key=lambda i: p["tables"][i]["bbox"][1])
+        for k, i in enumerate(order):
+            if k == 0 and p.get("joined") and chains:
+                chains[-1].append((pi, p["tables"][i]))
+            else:
+                chains.append([(pi, p["tables"][i])])
+    free = []
+    for chain in chains:
+        columns = []  # [mép trái, [(khóa, chữ)]]
+        for pi, t in chain:
+            for c in sorted(t["cells"], key=lambda c: c[1]):
+                col = next((x for x in columns if abs(x[0] - c[0]) <= 3), None)
+                if col is None:
+                    col = [c[0], []]
+                    columns.append(col)
+                col[1].append(((pi, c), text_of(words_inside(pages[pi]["words"], c))))
+        left = min((x[0] for x in columns), default=0)
+        for x, items in columns:
+            header = next((v for _, v in items if v), "")
+            style = column_style([v for _, v in items], number_style, header, first=x <= left + 3)
+            result.update((key, style) for key, _ in items)
+            if isinstance(style, ColumnStyle):
+                free += [v for _, v in items]
+    for p in pages:
+        free += [text_of(seg) for l in p["lines"] for seg in l["segments"][1:]]
+    return result, column_style(free, number_style)
+
+
+def mark_ambiguous(cell, fill):
+    cell.fill = fill
+    cell.comment = Comment("Dấu chấm/phẩy ở số này có thể là hàng nghìn hoặc thập phân, hãy dò lại với bản gốc.", "PDF")
+
+
 def render_pages_to_sheet(ws, pages_data, number_style):
     thin = Side(style="thin", color="000000")
     doubt_fill = PatternFill("solid", start_color="FFF2CC")  # số OCR đọc chưa chắc chắn
@@ -1968,7 +2139,8 @@ def render_pages_to_sheet(ws, pages_data, number_style):
             set_safe_cell(cell, f"{base} {extra}".strip())
 
     pages_data = [p for p in pages_data if p["words"]] or pages_data[:1]
-    pages_data = [{**p, "lines": pair_side_by_side(p["lines"])} for p in pages_data]
+    pages_data = join_pages([{**p, "lines": pair_side_by_side(p["lines"])} for p in pages_data])
+    cell_styles, free_style = number_styles(pages_data, number_style)
 
     # Ô bảng có 1 dòng nhưng chữ chia thành nhiều cụm cách xa nhau (VD: "Trọng lượng hàng :    19.965   (Kg)")
     # -> chia ô theo các cột sẵn có của bảng, giữ nguyên căn trái/phải như PDF
@@ -2081,6 +2253,7 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                 c1, c2 = col_of(x0), col_of(x1) - 1
                 if r2 < r1 or c2 < c1:
                     continue
+                style = cell_styles.get((p_index, cell_box), number_style)
                 cw = [w for w in words_inside(pdata["words"], (x0, top, x1, bottom)) if id(w) not in placed]
                 placed.update(id(w) for w in cw)
                 area = [(rr, cc) for rr in range(r1, r2 + 1) for cc in range(c1, c2 + 1)]
@@ -2093,7 +2266,7 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                     for k in area:
                         occupied[k] = ws.cell(row=k[0], column=k[1])
                     for group, a, b, align, indent in plan_segments(segs, c1, c2, set()):
-                        value, fmt, font = segments_value(group, number_style)
+                        value, fmt, font = segments_value(group, free_style if style is number_style else style)
                         target = ws.cell(row=r1, column=a)
                         set_safe_cell(target, value)
                         target.font = font
@@ -2117,13 +2290,15 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                 if cw and not segs:
                     lines = group_lines(cw)
                     multi_line = len(lines) > 1
-                    value, fmt, font = cell_value(lines, x1 - x0, number_style)
+                    value, fmt, font = cell_value(lines, x1 - x0, style)
                     set_safe_cell(cell, value)
                     if fmt:
                         cell.number_format = fmt
                     cell.font = font
                     if any(w.get("doubt") for w in cw):
                         cell.fill = doubt_fill
+                    if fmt and ambiguous_number(text_of(cw), style):
+                        mark_ambiguous(cell, doubt_fill)
                     gap_l = min(w["x0"] for w in cw) - x0
                     gap_r = x1 - max(w["x1"] for w in cw)
                     lefts = [min(w["x0"] for seg in l["segments"] for w in seg) for l in lines]
@@ -2158,7 +2333,7 @@ def render_pages_to_sheet(ws, pages_data, number_style):
         for line in pdata["lines"]:
             r = row_of(line["top"] - 1)
             for group, c1, c2, align, indent in plan_segments(line["segments"], 1, ncols, centered):
-                value, fmt, font = segments_value(group, number_style)
+                value, fmt, font = segments_value(group, number_style if group[0] is line["segments"][0] else free_style)
                 if (r, c1) in occupied or ws.cell(row=r, column=c1).value not in (None, ""):
                     append_text(target_cell(r, c1), str(value))
                     continue
@@ -2179,6 +2354,10 @@ def render_pages_to_sheet(ws, pages_data, number_style):
                 if c2 > c1:
                     ws.merge_cells(start_row=r, start_column=c1, end_row=r, end_column=c2)
 
+        if p_index < len(pages_data) - 1 and pages_data[p_index + 1].get("joined"):
+            row_cursor += len(ys) - 1  # bảng chạy tiếp: hàng đầu trang sau nằm ngay dưới hàng cuối trang này
+            page_breaks.append(row_cursor - 1)
+            continue
         row_cursor += len(ys)
         if p_index < len(pages_data) - 1:
             page_breaks.append(row_cursor - 1)
@@ -2311,39 +2490,44 @@ def style_sheet(ws, df):
 
 def build_table_excel(tables, layout, number_style):
     def convert(df):
+        unsure = set()
         cell_fmts, out = {}, df.copy()
-        for c in out.columns:
+        for j, c in enumerate(out.columns):
             vals = []
+            style = column_style(list(out[c]), number_style, str(c), first=j == 0)
             for r_idx, v in enumerate(out[c]):
-                num, fmt = parse_number(v, number_style)
+                num, fmt = parse_number(v, style)
+                if num is not None and ambiguous_number(v, style):
+                    unsure.add((c, r_idx))
                 vals.append(num if num is not None else sanitize_excel_text(v))
                 if fmt:
                     cell_fmts[(c, r_idx)] = fmt
             out[c] = pd.Series(vals, dtype=object)
-        return out, cell_fmts
+        return out, cell_fmts, unsure
 
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         prepared = [(p, *convert(d)) for p, d in tables]
         sheets = []
         if layout == "Mỗi bảng một sheet":
-            for idx, (pages, df, cell_fmts) in enumerate(prepared, start=1):
+            for idx, (pages, df, cell_fmts, unsure) in enumerate(prepared, start=1):
                 safe_name = re.sub(r"[:\\/?*\[\]]", "_", f"Bang{idx}_Tr{pages}")[:31]
-                sheets.append((safe_name, df, cell_fmts))
+                sheets.append((safe_name, df, cell_fmts, unsure))
         else:
-            existing_cols = {c for _, d, _ in prepared for c in d.columns}
+            existing_cols = {c for _, d, *_ in prepared for c in d.columns}
             page_col = "Trang_PDF" if "Trang" in existing_cols else "Trang"
             tbl_col = "Bang_so" if "Bảng số" in existing_cols else "Bảng số"
-            frames, fmts_all, offset = [], {}, 0
-            for i, (p, d, cf) in enumerate(prepared, start=1):
+            frames, fmts_all, unsure_all, offset = [], {}, set(), 0
+            for i, (p, d, cf, uns) in enumerate(prepared, start=1):
                 frames.append(d.assign(**{page_col: p, tbl_col: i}))
                 for (col, r_idx), fmt in cf.items():
                     fmts_all[(col, offset + r_idx)] = fmt
+                unsure_all.update((col, offset + r_idx) for col, r_idx in uns)
                 offset += len(d)
             all_df = pd.concat(frames, ignore_index=True)
             cols = [page_col, tbl_col] + [c for c in all_df.columns if c not in (page_col, tbl_col)]
-            sheets.append(("Du_lieu_PDF", all_df[cols].fillna(""), fmts_all))
-        for name, df, cell_fmts in sheets:
+            sheets.append(("Du_lieu_PDF", all_df[cols].fillna(""), fmts_all, unsure_all))
+        for name, df, cell_fmts, unsure in sheets:
             df.to_excel(writer, index=False, sheet_name=name)
             ws = writer.sheets[name]
             style_sheet(ws, df)
@@ -2356,6 +2540,8 @@ def build_table_excel(tables, layout, number_style):
                 j = col_map.get(c)
                 if j is not None:
                     ws.cell(row=r_idx + 2, column=j).number_format = fmt
+                    if (c, r_idx) in unsure:
+                        mark_ambiguous(ws.cell(row=r_idx + 2, column=j), PatternFill("solid", start_color="FFF2CC"))
     return buffer.getvalue()
 
 
@@ -5201,14 +5387,18 @@ def _write_ai_sheet(ws, title_lines, headers, rows, text_lines, footer_lines, nu
     r_cursor += 1
 
     norm_rows = []
+    styles = [column_style([clean_cell(r[i]) for r in rows if r and i < len(r)], number_style, cols[i], first=i == 0)
+              for i in range(len(cols))]
     for raw_r in rows:
         nr = _normalize_row_width(raw_r, len(cols))
         norm_rows.append(nr)
         for c_idx, val in enumerate(nr, start=1):
             cell = ws.cell(row=r_cursor, column=c_idx)
-            num, fmt = parse_number(val, number_style)
+            num, fmt = parse_number(val, styles[c_idx - 1])
             if num is not None:
                 cell.value = num
+                if ambiguous_number(val, styles[c_idx - 1]):
+                    mark_ambiguous(cell, PatternFill("solid", start_color="FFF2CC"))
                 cell.number_format = fmt
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             else:
