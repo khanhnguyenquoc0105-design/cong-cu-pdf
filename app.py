@@ -80,7 +80,7 @@ def _env_int(name, default):
         return default
 
 
-PAGE_SLOTS_N = _env_int("PDF_TOOL_PAGES", WORKERS if _LOCAL else 1)  # tổng số trang phân tích cùng lúc của MỌI người dùng
+PAGE_SLOTS_N = _env_int("PDF_TOOL_PAGES", WORKERS)  # tổng số trang phân tích cùng lúc của MỌI người dùng
 MAX_UPLOAD_MB = _env_int("PDF_TOOL_MAX_MB", 200 if _LOCAL else 50)
 NEW_ST = "max_upload_size" in inspect.signature(st.file_uploader).parameters  # Streamlit cũ trên máy cá nhân: bỏ qua
 UPLOAD_LIMIT = {"max_upload_size": MAX_UPLOAD_MB} if NEW_ST and not _LOCAL else {}
