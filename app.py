@@ -1,13 +1,19 @@
 import base64
+import gc
 import hashlib
+import inspect
 import io
 import json
 import math
 import os
 import random
 import re
+import textwrap
+import unicodedata
+import difflib
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -43,6 +49,8 @@ st.set_page_config(page_title="Công cụ PDF", page_icon="🧰", layout="wide")
 
 MODE_LAYOUT = "Giữ nguyên bố cục trang PDF (giống bản in)"
 MODE_TABLE = "Chỉ lấy dữ liệu bảng (để lọc, tính toán)"
+MODE_FIN = "Báo cáo tài chính"  # tự nhận ra, không phải lựa chọn trên màn hình
+FIN_SHEET = "Báo cáo tài chính"
 NUM_VN = "Việt Nam (1.234.567,89)"
 NUM_EN = "Quốc tế (1,234,567.89)"
 NUM_TEXT = "Giữ nguyên dạng chữ"
@@ -55,7 +63,6 @@ KIND_VECTOR = "vector"  # PDF xuất từ phần mềm
 KIND_SCAN_TEXT = "scan_text"  # ảnh scan đã có sẵn lớp chữ (máy scan tự OCR)
 KIND_SCAN = "scan"  # ảnh scan không có chữ -> phải OCR
 
-RENDER_LOCK = threading.Lock()  # thư viện vẽ trang PDF không chạy song song được
 CPUS = os.cpu_count() or 2
 # Máy cá nhân: dùng hết nhân CPU. Máy chủ Linux (Streamlit Cloud): giới hạn để an toàn RAM. Có thể tự đặt PDF_TOOL_WORKERS.
 _LOCAL = sys.platform in ("darwin", "win32")
@@ -64,7 +71,68 @@ try:
 except (KeyError, ValueError):
     OCR_PROCS = max(2, min(8, CPUS)) if _LOCAL else max(2, min(4, CPUS))
 WORKERS = min(4, OCR_PROCS) if _LOCAL else min(2, OCR_PROCS)  # số trang xử lý cùng lúc
-OCR_POOL = ThreadPoolExecutor(max_workers=OCR_PROCS)  # mọi lượt gọi Tesseract dùng chung, không vượt số nhân CPU
+
+
+def _env_int(name, default):
+    try:
+        return max(1, int(os.environ[name]))
+    except (KeyError, ValueError):
+        return default
+
+
+PAGE_SLOTS_N = _env_int("PDF_TOOL_PAGES", WORKERS if _LOCAL else 1)  # tổng số trang phân tích cùng lúc của MỌI người dùng
+MAX_UPLOAD_MB = _env_int("PDF_TOOL_MAX_MB", 200 if _LOCAL else 50)
+NEW_ST = "max_upload_size" in inspect.signature(st.file_uploader).parameters  # Streamlit cũ trên máy cá nhân: bỏ qua
+UPLOAD_LIMIT = {"max_upload_size": MAX_UPLOAD_MB} if NEW_ST and not _LOCAL else {}
+
+
+@st.cache_resource(show_spinner=False)
+def shared_limits(pages, ocr):
+    """Streamlit chạy lại cả file này cho từng người, từng lần bấm. Khoá và hàng đợi phải nằm ở đây
+    thì mọi người dùng mới thật sự dùng chung một bộ."""
+    if sys.platform == "linux":
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").mallopt(-8, 2)  # M_ARENA_MAX: bớt vùng nhớ thừa khi có nhiều luồng
+        except (OSError, AttributeError):
+            pass
+    return threading.Lock(), threading.Lock(), threading.BoundedSemaphore(pages), ThreadPoolExecutor(max_workers=ocr)
+
+
+# RENDER_LOCK: thư viện vẽ trang PDF không chạy song song được. HEAVY_LOCK: mỗi lúc chỉ chuẩn hoá một file.
+# OCR_POOL: mọi lượt gọi Tesseract dùng chung, không vượt số nhân CPU.
+RENDER_LOCK, HEAVY_LOCK, PAGE_SLOTS, OCR_POOL = shared_limits(PAGE_SLOTS_N, OCR_PROCS)
+
+
+def free_memory():
+    """Trả RAM đã dùng xong về cho máy chủ (Linux giữ lại nếu không yêu cầu)."""
+    if PYMUPDF and not _LOCAL:
+        pymupdf.TOOLS.store_shrink(100)  # ảnh trang đã giải nén mà MuPDF giữ lại, có thể tới 256 MB
+    if sys.platform == "linux":
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
+
+def lazy_download(make):
+    """Chỉ tạo dữ liệu khi người dùng bấm tải, để không giữ thêm một bản sao của file trong RAM."""
+    return make if NEW_ST else make()
+
+
+class UndoFile:
+    """Một bước hoàn tác, để trên ổ đĩa thay vì RAM. File tạm tự xoá khi không còn dùng."""
+
+    def __init__(self, data):
+        self._f = tempfile.TemporaryFile()
+        self._f.write(data)
+
+    def read(self):
+        self._f.seek(0)
+        return self._f.read()
 
 ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
@@ -666,6 +734,13 @@ def _line_edge(x0, top, x1, bottom, orient):
     }
 
 
+def _is_glyph_row(binary, r0, r1, a, b):
+    """Dãy chữ số in đậm, scan mờ dính vào nhau thành một vệt ngang: sát vệt đó (trên hoặc dưới) vẫn còn nét chữ
+    ở mọi hàng điểm ảnh. Đường kẻ thật thì sát nó là khoảng trắng."""
+    above, below = binary[max(0, r0 - 10):max(0, r0 - 2), a:b], binary[r1 + 3:r1 + 11, a:b]
+    return any(len(z) == 8 and z.mean(axis=1).min() > 0.18 for z in (above, below))
+
+
 def detect_lines(gray, sx, sy):
     binary = gray < _otsu_threshold(gray)
     h_px, w_px = gray.shape
@@ -675,6 +750,9 @@ def detect_lines(gray, sx, sy):
     v_mask_t, v_segs = _long_runs(np.ascontiguousarray(binary.T), max(int(16 / sy), 20))
     edges, h_lines = [], []
     for r0, r1, a, b in h_segs:
+        if (b - a) * sx < 160 and _is_glyph_row(binary, r0, r1, a, b):
+            h_mask[r0:r1 + 1, a:b] = False
+            continue
         yc = (r0 + r1 + 1) / 2 * sy
         h_lines.append((a * sx, b * sx, yc))
         edges.append(_line_edge(a * sx, yc, b * sx, yc, "h"))
@@ -738,6 +816,15 @@ def detect_photo_lines(gray, sx, sy, broken=False):
 
     def y_at(l, x):
         return l[2] + l[3] * (x - (l[0] + l[1]) / 2)
+
+    def is_glyphs(l):  # như _is_glyph_row, đo dọc theo đường nghiêng
+        xs = np.arange(int(l[0]), min(int(l[1]), binary.shape[1]))
+        half = max(abs(r - y_at(l, (a + b) / 2)) for r, a, b in l[4]) + 3
+        cover = lambda k: binary[np.clip(np.rint(y_at(l, xs) + k).astype(int), 0, binary.shape[0] - 1), xs].mean()
+        return any(min(cover(sign * (half + k)) for k in range(8)) > 0.18 for sign in (-1, 1))
+
+    if not broken:
+        hor = [l for l in hor if (l[1] - l[0]) * sx >= 160 or not is_glyphs(l)]
 
     tol_x, tol_y = 5 / sx, 5 / sy
     ver = [v for v in ver if sum(l[0] - tol_x <= v[2] <= l[1] + tol_x and v[0] - tol_y <= y_at(l, v[2]) <= v[1] + tol_y
@@ -944,14 +1031,28 @@ def fix_ocr_number(text):
     return text.replace("§", "8")
 
 
-def tesseract_words(img, psm, min_conf=15, extra="", keep_bars=False):
+def has_english():
+    """Bộ chữ tiếng Anh thường cài sẵn cùng Tesseract; nó đọc số, mã hàng và tên riêng nét rỗ chính xác hơn hẳn bộ tiếng Việt."""
+    global _HAS_ENGLISH
+    if _HAS_ENGLISH is None:
+        try:
+            _HAS_ENGLISH = "eng" in pytesseract.get_languages(config="")
+        except Exception:
+            return False
+    return _HAS_ENGLISH
+
+
+_HAS_ENGLISH = None
+
+
+def tesseract_words(img, psm, min_conf=15, extra="", keep_bars=False, lang="vie"):
     if not isinstance(img, Image.Image):
         img = Image.fromarray(img)
     img.format = "BMP"  # chuyển ảnh cho Tesseract không qua nén PNG: nhanh hơn, điểm ảnh giữ nguyên
-    data = pytesseract.image_to_data(img, lang="vie", config=f"--oem 1 --psm {psm} {extra}".strip(), output_type=pytesseract.Output.DICT)
+    data = pytesseract.image_to_data(img, lang=lang, config=f"--oem 1 --psm {psm} {extra}".strip(), output_type=pytesseract.Output.DICT)
     out = []
     for i, text in enumerate(data["text"]):
-        text = (text or "").strip()
+        text = (text or "").strip().replace("\u2044", "/")
         if not (keep_bars and re.fullmatch(r"[BS]\d{1,3}", text)):  # mã hàng B16, S5: không đổi thành 816, 55
             text = fix_ocr_number(text)
         conf = float(data["conf"][i])
@@ -1049,12 +1150,12 @@ def ink_rows(crop):
 PHOTO_SCALE = 0.6
 
 
-def scaled_words(img, scale, psm, min_conf=25, extra=""):
+def scaled_words(img, scale, psm, min_conf=25, extra="", lang="vie"):
     """OCR ảnh ở cỡ khác nhưng trả tọa độ theo ảnh gốc."""
     pil = Image.fromarray(img)
     if scale != 1.0:
         pil = pil.resize((max(1, round(pil.width * scale)), max(1, round(pil.height * scale))), Image.LANCZOS)
-    words = tesseract_words(pil, psm, min_conf=min_conf, extra=extra, keep_bars=True)
+    words = tesseract_words(pil, psm, min_conf=min_conf, extra=extra, keep_bars=True, lang=lang)
     for w in words:
         w["px"] = tuple(int(round(v / scale)) for v in w["px"])
     return words
@@ -1097,7 +1198,7 @@ def fix_letter_one(word, img, offset=(0, 0)):
         if start is not None:
             if text[-1] in "Il|" and len(text) > 1:
                 text = text[:-1] + "1"
-            elif text[-1] not in "ARIFPTYElXKZV|1" or x0 + start >= x1 - 1:
+            elif text[-1] not in "ARIFPTYElXKZVL|1" or x0 + start >= x1 - 1:
                 text += "1"
                 word["px"] = (word["px"][0], word["px"][1], word["px"][2] + extra // 2, word["px"][3])
     word["text"] = text
@@ -1267,10 +1368,17 @@ def settle_numbers(cells, store=None):
     reliable = []
     for c in cells:
         c["numeric"] = sum(looks_numeric(t) and not re.search(r"[^\W\d_]", t) for t in c["texts"]) * 2 > len(c["texts"])
+        if not c["glyphs"] and any(re.search(r"[A-Z]{2}.*\d.*[/+-]", t) and len(t) >= 8 for t in c["texts"]):
+            c["numeric"] = False  # mã hàng dài đọc sót phần đầu
         c["wordy"] = sum(sum(ch.isalpha() for ch in t) >= 3 for t in c["texts"]) * 2 > len(c["texts"])
         col = by_column.get(c["column"], [])
         c["in_numeric_column"] = len(col) >= 4 and sum(col) >= 0.6 * len(col)
         votes = Counter(digits_of(t) for t in c["texts"] + c["digits"] if looks_numeric(t))
+        if c["glyphs"]:  # hình có hai chữ số thì không nhận kết quả đọc sót còn một
+            fit = {t: n for t, n in votes.items() if len(t) == sum(g[0] == "d" for g in c["glyphs"])}
+            if fit and (max(fit.values()) >= 2 or all(len(t) <= len(next(iter(fit))) for t in votes)):
+                c["thin"] = max(fit.values()) < 2
+                votes = Counter(fit)
         c["votes"] = votes
         if c["glyphs"] and votes and c["numeric"]:
             best, n = votes.most_common(1)[0]
@@ -1308,7 +1416,8 @@ def settle_numbers(cells, store=None):
                 if WELL_FORMED_NUMBER.fullmatch(candidate) and votes[digits_of(candidate)] == highest:
                     out.append((candidate, True))
                     continue
-        reads = Counter(t.replace(" ", "") for t in c["texts"] + c["digits"] if WELL_FORMED_NUMBER.match(t.replace(" ", "")))
+        reads = Counter(t.replace(" ", "") for t in c["texts"] + c["digits"] if WELL_FORMED_NUMBER.match(t.replace(" ", ""))
+                        and (not c["votes"] or digits_of(t) in c["votes"]))
         if not c["numeric"] and not reads:
             out.append(None)
             continue
@@ -1325,8 +1434,24 @@ def settle_numbers(cells, store=None):
         if not text:
             out.append(None)
             continue
+        if c["votes"]:  # dấu phẩy thập phân hay bị đọc sót, hiếm khi bị thêm: tin lượt đọc có dấu nếu cùng chữ số
+            marked = [t for t in reads if digits_of(t) == digits_of(text) and re.search(r"[.,]\d{1,2}$", t)]
+            if marked and text.isdigit():
+                text, n = max(marked, key=lambda t: reads[t]), 0
+        if c.get("thin"):
+            n = 0
         # hình chữ không tách rõ được (mờ, dính, bị vệt đè) thì chỉ tin khi mọi lần đọc đều giống nhau
         out.append((text, n < total if not glyphs else n * 3 < total * 2))
+    # Cả cột viết dấu phẩy thập phân mà vài ô đọc ra dấu chấm (hoặc ngược lại): theo số đông
+    for column in {c["column"] for c in cells}:
+        idx = [i for i, c in enumerate(cells) if c["column"] == column and out[i] and re.search(r"[.,]\d{1,2}$", out[i][0])]
+        marks = Counter(re.search(r"[.,](?=\d{1,2}$)", out[i][0]).group(0) for i in idx)
+        if len(idx) >= 5 and marks.most_common(1)[0][1] >= 0.75 * len(idx):
+            mark = marks.most_common(1)[0][0]
+            for i in idx:
+                fixed = re.sub(r"[.,](?=\d{1,2}$)", mark, out[i][0])
+                if fixed.count(mark) == 1:
+                    out[i] = (fixed, out[i][1])
     # Cột mà mọi số đều cùng số chữ số thập phân: dựng lại dấu cho ô đọc được chữ số nhưng hỏng dấu, và luôn đánh dấu để dò
     for i, c in enumerate(cells):
         same = [out[j][0] for j, o in enumerate(cells) if o["column"] == c["column"] and out[j] and out[j][0] not in ("", "-")]
@@ -1346,7 +1471,7 @@ def settle_numbers(cells, store=None):
     return out
 
 
-def _start_cell_reads(pieces, passes):
+def _start_cell_reads(pieces, passes, lang="vie"):
     """Ghép các ô thành từng ảnh dọc rồi giao cho OCR_POOL. Trả về hàm lấy kết quả: [các lượt đọc] cho từng ô."""
     gap, batches, height = 30, [[]], 0
     for p in pieces:
@@ -1366,7 +1491,7 @@ def _start_cell_reads(pieces, passes):
             spans.append((y, y + crop.shape[0], ox - gap, oy - y))
             y += crop.shape[0] + gap
         smooth = np.array(Image.fromarray(canvas).filter(ImageFilter.GaussianBlur(1.5)))
-        jobs.append((spans, [OCR_POOL.submit(scaled_words, smooth if blur else canvas, scale, 6, 0 if extra else 25, extra)
+        jobs.append((spans, [OCR_POOL.submit(scaled_words, smooth if blur else canvas, scale, 6, 0 if extra else 25, extra, lang)
                              for scale, blur, extra in passes]))
 
     def collect():
@@ -1416,21 +1541,33 @@ def photo_cell_words(pieces, first=None):
             hard_text.append(k)
         else:
             hard_number.append(k)
+    # Trang nét rỗ (CamScanner trắng đen, fax): hai lượt đọc hay cùng sai một kiểu nên số nào chưa thật chắc đều phải đọc kỹ
+    filled = [k for k, r in enumerate(first_reads) if any(r)]
+    if has_english() and len(filled) >= 8 and len(hard_text) + len(hard_number) > 0.3 * len(filled):
+        easy = [k for k in filled if all_reads[k] is not None and k not in quick]
+        for k in easy:
+            numeric = bool(WELL_FORMED_NUMBER.match("".join(w["text"] for w in all_reads[k][0])))
+            (hard_number if numeric else hard_text).append(k)
+            all_reads[k] = None
     digits_only = "-c tessedit_char_whitelist=0123456789.,-"
     third = _start_cell_reads([pieces[k] for k in hard_text + hard_number], [(PHOTO_SCALE, 0, "")])
+    latin = [k for k in range(len(pieces)) if k not in quick and
+             (all_reads[k] is None or min((w.get("conf", 0) for r in first_reads[k] for w in r), default=0) < 80)] if has_english() else []
+    english = _start_cell_reads([pieces[k] for k in latin], [(1.0, 0, ""), (0.75, 1.5, ""), (1.0, 1.5, "")], "eng")
     digits = _start_cell_reads([pieces[k] for k in hard_number],
-                               [(0.75, 1.5, digits_only), (1.0, 1.5, digits_only), (0.75, 0, digits_only)])
+                               [(0.75, 1.5, digits_only), (1.0, 1.5, digits_only), (0.75, 0, digits_only)], "eng" if latin else "vie")
     for k, (small,) in zip(hard_text + hard_number, third()):
         all_reads[k] = (small, *first_reads[k], [], [], [])
     for k, extra in zip(hard_number, digits()):
         all_reads[k] = (*all_reads[k][:3], *extra)
+    latin_reads = {k: reads for k, reads in zip(latin, english()) if any(reads)}
 
     infos, keepers = [], quick | set(hard_number)
     for k, ((crop, ox, oy), reads, glyphs) in enumerate(zip(pieces, all_reads, glyph_list)):
         infos.append({
             "keep": k in keepers,  # đủ chắc để lưu làm mẫu chữ số lâu dài
             "glyphs": glyphs, "column": ox,
-            "texts": [" ".join(w["text"] for w in tidy_cell(r)) for r in reads[:3]],
+            "texts": [" ".join(w["text"] for w in tidy_cell(r)) for r in latin_reads.get(k, reads[:3])],
             "digits": ["".join(w["text"] for w in sorted(r, key=lambda w: w["px"][0])) for r in reads[3:]],
         })
     result = []
@@ -1462,7 +1599,9 @@ def photo_cell_words(pieces, first=None):
             else:
                 boxes = [w["px"] for r in reads for w in r if any(ch.isdigit() for ch in w["text"])]
                 box = tuple(int(np.median([b[i] for b in boxes])) for i in range(4))
-            result.append([{"text": number[0], "px": box, "conf": 90.0, "doubt": number[1]}])
+            alts = {t.replace(" ", "") for t in info["texts"] + info["digits"]} - {number[0]}
+            result.append([{"text": number[0], "px": box, "conf": 90.0, "doubt": number[1],
+                            "alts": sorted(t for t in alts if WELL_FORMED_NUMBER.match(t))}])
             continue
         options = plain[k]
         texts = [" ".join(w["text"] for w in o) for o in options]
@@ -1492,8 +1631,187 @@ def photo_cell_words(pieces, first=None):
         if any(numeric) and count[texts[best]] < 2:
             for w in chosen:
                 w["doubt"] = True
+        if k in latin_reads:
+            chosen = merge_latin(chosen, options, latin_reads[k], crop, (ox, oy))
         result.append(chosen)
+    match_column_words(result, pieces)
     return result
+
+
+def bare(text):
+    """Bỏ dấu tiếng Việt."""
+    text = unicodedata.normalize("NFD", text.replace("đ", "d").replace("Đ", "D"))
+    return "".join(ch for ch in text if not unicodedata.combining(ch))
+
+
+VIET_LETTERS = set("aàáảãạăằắẳẵặâầấẩẫậbcdđeèéẻẽẹêềếểễệghiìíỉĩịklmnoòóỏõọôồốổỗộơờớởỡợpqrstuùúủũụưừứửữựvxyỳýỷỹỵ.,;:()")
+
+
+def fix_row_numbers(result, pieces, ks):
+    """Tách cột đầu thành từng bảng (gặp tiêu đề hoặc khoảng cách lớn) rồi sửa số thứ tự trong từng bảng."""
+    ks = sorted(ks, key=lambda k: pieces[k][2])
+    steps = [pieces[b][2] - pieces[a][2] for a, b in zip(ks, ks[1:])]
+    if not steps:
+        return
+    usual, group = float(np.median(steps)), []
+    for i, k in enumerate(ks):
+        text = "".join(w["text"] for w in result[k])
+        title = len(text) > 2 and not re.search(r"\d", text)
+        if group and (title or steps[i - 1] > 1.8 * usual):
+            _fix_row_numbers(result, group)
+            group = []
+        if not title:
+            group.append(k)
+    _fix_row_numbers(result, group)
+
+
+def _fix_row_numbers(result, ks):
+    """Cột số thứ tự 1, 2, 3...: ô đọc lệch mà các ô hai bên đều đúng thứ tự thì lấy đúng số còn thiếu."""
+    ks = [k for k in ks if len(result[k]) == 1]
+    values = [int(result[k][0]["text"]) if re.fullmatch(r"\d{1,4}", result[k][0]["text"]) else None for k in ks]
+    offsets = [v - i if v is not None else None for i, v in enumerate(values)]
+    if len(ks) < 6 or Counter(o for o in offsets if o is not None).most_common(1)[0][1] < 0.5 * len(ks):
+        return
+    main = {o for o, n in Counter(o for o in offsets if o is not None).items() if n >= 3}
+    for i, k in enumerate(ks):
+        before = [o for o in offsets[:i] if o in main][-2:]
+        after = [o for o in offsets[i + 1:] if o in main][:2]
+        near = before[-1:] + after[:1] if before and after else before or after
+        if len(near) == 2 and near[0] == near[1]:
+            w = result[k][0]
+            if near[0] + i < 1 or not (re.search(r"\d", w["text"]) or len(w["text"]) <= 2):
+                continue  # tiêu đề cột
+            inside = bool(before and after)
+            if offsets[i] != near[0] and not inside and not set(str(near[0] + i)) & set(w["text"]):
+                continue  # đầu/cuối bảng chỉ được suy ra khi chữ đọc được có phần giống
+            if offsets[i] != near[0] and (values[i] is None or offsets[i] not in main):
+                w["text"], w["doubt"] = str(near[0] + i), False
+            elif offsets[i] == near[0]:
+                w["doubt"] = False
+
+
+def merge_latin(chosen, options, latin, crop, offset):
+    """Chọn từng chữ giữa bộ tiếng Việt và bộ tiếng Anh theo điểm tin cậy: chữ có dấu theo bộ Việt, mã và tên riêng theo bộ Anh."""
+    def same(a, b):
+        w = min(a[2], b[2]) - max(a[0], b[0])
+        h = min(a[3], b[3]) - max(a[1], b[1])
+        return w > 0.6 * max(a[2] - a[0], b[2] - b[0]) and h > 0.4 * min(a[3] - a[1], b[3] - b[1])
+
+    def touches(a, b):
+        return min(a[2], b[2]) - max(a[0], b[0]) > 2 and min(a[3], b[3]) - max(a[1], b[1]) > 0.3 * min(a[3] - a[1], b[3] - b[1])
+
+    def score(reads, px):
+        """{chữ: (điểm trung bình trên mọi lượt, số lượt)} tại một chỗ."""
+        got = {}
+        for r in reads:
+            w = next((w for w in r if same(w["px"], px)), None)
+            if w:
+                total, n = got.get(w["text"], (0.0, 0))
+                got[w["text"]] = (total + w.get("conf", 0) / len(reads), n + 1)
+        return got
+
+    latin = [[dict(w) for w in tidy_cell(r)] for r in latin]
+    for r in latin:
+        for w in r:
+            fix_letter_one(w, crop, offset)
+    viet = options[-3:] if len(options) > 3 else options
+    out = []
+    for w in chosen:
+        eng = score(latin, w["px"])
+        if eng:
+            text, (points, n) = max(eng.items(), key=lambda e: e[1])
+            own = score(viet, w["px"])
+            mine = own.get(w["text"], (0.0, 1))
+            accented = bare(w["text"]) != w["text"]
+            if text.isascii() and n >= 2:
+                w = {**w, "latin": text}
+            bonus = 20 if any(ch.isdigit() for ch in text) else 0  # mã có số: bộ Anh đáng tin hơn
+            viet_word = accented and set(w["text"].lower()) <= VIET_LETTERS
+            if text != w["text"] and text.isascii() and n >= 2 and points + bonus > mine[0] + (15 if mine[1] >= 2 else 0) and not viet_word:
+                w = {**w, "text": text}
+        out.append(w)
+    for w in max(latin, key=lambda r: sum(x.get("conf", 0) for x in r), default=[]):  # chữ bộ Việt bỏ sót hẳn
+        if not any(touches(w["px"], o["px"]) for o in out) and any(ch.isalnum() for ch in w["text"]) and w["text"].isascii():
+            points, n = score(latin, w["px"]).get(w["text"], (0, 0))
+            if n >= 2 and points >= 55:
+                out.append(w)
+    return out
+
+
+def reading_order(words):
+    items = [{"text": w["text"], "x0": w["px"][0], "top": w["px"][1], "x1": w["px"][2], "bottom": w["px"][3], "src": w} for w in words]
+    return [[w["src"] for seg in l["segments"] for w in seg] for l in group_lines(items)] if items else []
+
+
+def match_repeated_phrases(words_of_cells):
+    """Ghi chú lặp đi lặp lại trong một cột ("chú Dũng"): cùng chữ không dấu, cùng chữ kế bên thì theo dạng gặp nhiều nhất."""
+    for side in (1, -1):
+        groups = {}
+        for words in words_of_cells:
+            for i, w in enumerate(words):
+                j = i + side
+                if 0 <= j < len(words) and w["text"].isalpha() and len(w["text"]) > 1:
+                    groups.setdefault((bare(w["text"]).lower(), bare(words[j]["text"]).lower()), []).append(w)
+        for group in groups.values():
+            forms = Counter(w["text"] for w in group)
+            good, n = forms.most_common(1)[0]
+            if n >= 3 and n >= 3 * (len(group) - n):
+                for w in group:
+                    if w["text"].lower() != good.lower():
+                        w["text"] = good
+
+
+def match_column_words(result, pieces):
+    """Trong một cột, chữ lặp lại nhiều lần (Starmaya, kg...) là chuẩn để sửa ô đọc lệch một hai nét.
+    Không đụng tới chữ có số, trừ nhầm I/l với số 1 (THAI trong cột toàn THA1)."""
+    columns = []
+    for k, (crop, ox, oy) in enumerate(pieces):
+        col = next((c for c in columns if abs(c[0] - ox) <= 12 and abs(c[1] - ox - crop.shape[1]) <= 12), None)
+        if col is None:
+            col = [ox, ox + crop.shape[1], []]
+            columns.append(col)
+        col[2].append(k)
+    ones = str.maketrans("Il|L", "1111")
+    left = min((c[0] for c in columns), default=0)
+    for x, _, ks in columns:
+        if x <= left + 12:
+            fix_row_numbers(result, pieces, ks)
+        match_repeated_phrases([[w for seg in reading_order(result[k]) for w in seg] for k in ks])
+        shapes = {}  # THAI, THAL, THA1 trong cùng cột là một mã
+        for k in ks:
+            for w in result[k]:
+                code = next((t for t in (bare(w["text"]), w.get("latin", "")) if re.fullmatch(r"[A-Z]{1,4}[Il|L1]", t)), None)
+                if code:
+                    shapes.setdefault(code.translate(ones), []).append(w)
+        for code, words in shapes.items():
+            if 6 * sum(w["text"] == code for w in words) >= len(words) > 2:
+                for w in words:
+                    w["text"] = code
+        def core(w):
+            return w["text"].rstrip(".,:;")
+
+        seen = Counter(core(w) for k in ks for w in result[k])
+        for k in ks:
+            for w in result[k]:
+                text, n = core(w), seen[core(w)]
+                tail = w["text"][len(text):].replace(";", ":")
+                latin = w.get("latin", text)
+                if latin != text and seen[latin] >= 4 and seen[latin] >= 4 * n:
+                    w["text"] = latin + tail  # "kỹ" trong cột toàn "kg", bộ tiếng Anh cũng đọc là kg
+                    continue
+                if any(ch.isdigit() for ch in text) or n > 2:
+                    continue
+                for good, m in seen.most_common():
+                    if m < 4 or m < 4 * n or good == text:
+                        break
+                    if good.translate(ones) == text.translate(ones) and re.search(r"\d", good):
+                        w["text"] = good + tail
+                        break
+                    if len(good) < 5 or not good.isalpha() or not good.isascii() or abs(len(good) - len(text)) > 1:
+                        continue
+                    if difflib.SequenceMatcher(None, good, text).ratio() >= 0.75 and w.get("conf", 0) < 85:
+                        w["text"] = good + tail
+                        break
 
 
 def text_rows(crop):
@@ -1677,7 +1995,1099 @@ def ocr_words(clean, cells_px, photo=False, full=None):
 # ============================================================================
 # Phân tích 1 trang -> dữ liệu dùng chung cho cả 2 kiểu xuất
 # ============================================================================
-def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=True, clean_scan=False):
+# Câu mẫu luôn viết giống nhau trong biên bản, hợp đồng, hóa đơn: OCR sai dấu/sai một hai nét thì đưa về đúng câu
+SET_PHRASES = [p.split() for p in (
+    "cộng hòa xã hội chủ nghĩa việt nam", "độc lập - tự do - hạnh phúc", "biên bản bàn giao", "biên bản nghiệm thu",
+    "đại diện bên giao", "đại diện bên nhận", "đại diện bên mua", "đại diện bên bán", "công ty cổ phần", "công ty tnhh",
+    "hóa đơn giá trị gia tăng", "hai bên cùng thống nhất", "bên giao đã giao", "bên nhận đã đồng ý nhận đầy đủ số lượng",
+    "có giá trị pháp lý như nhau", "được lập thành", "ghi trong danh mục trên", "bàn giao số lượng", "tổng cộng",
+    "cà phê", "số lượng", "khối lượng", "đơn vị", "đơn giá", "thành tiền", "chức vụ", "thủ kho", "ghi chú", "đặc sản",
+    "đủ mẫu", "gửi kèm", "không đủ")]
+
+
+def fix_set_phrases(words):
+    """Câu dài (từ 3 chữ) cho phép sai vài nét; cụm hai chữ chỉ sửa dấu khi phần không dấu trùng khít.
+    Câu giống nhất được chọn trước, và từng chữ cũng phải giống, để "bên nhận" không bị kéo thành "bên giao"."""
+    def alike(a, b):
+        return 1.0 if a == b else difflib.SequenceMatcher(None, a, b).ratio()
+
+    for line in group_lines(words):
+        for seg in line["segments"]:
+            cores = [w["text"].strip(".,:;'") for w in seg]
+            plain = [bare(c).lower() for c in cores]
+            found = []
+            for phrase in SET_PHRASES:
+                n, want = len(phrase), [bare(p) for p in phrase]
+                for i in range(len(seg) - n + 1):
+                    got = plain[i:i + n]
+                    if any(ch.isdigit() for t in got for ch in t) or (n < 3 and got != want):
+                        continue
+                    score = alike(" ".join(got), " ".join(want))
+                    if score >= 0.85 and all(alike(a, b) >= 0.6 for a, b in zip(got, want)):
+                        found.append((-score, -n, i, phrase))
+            used = set()
+            for _, n, i, phrase in sorted(found):
+                if used & set(range(i, i - n)):
+                    continue
+                used |= set(range(i, i - n))
+                for k, good in zip(range(i, i - n), phrase):
+                    core = cores[k]
+                    if core and core.lower() != good:
+                        good = good.upper() if core.isupper() and len(core) > 1 else good.capitalize() if core[0].isupper() else good
+                        seg[k]["text"] = seg[k]["text"].replace(core, good)
+
+
+def drop_scanner_mark(words, width, height):
+    """Bỏ nhãn "Scanned with CamScanner" ở góc dưới trang: không thuộc tài liệu và làm bảng qua trang không nối được."""
+    mark = [w for w in words if w["top"] > 0.85 * height and re.search(r"camsc|scann(er|ed)|^canned|^nned$", w["text"], re.I)]
+    if not mark:
+        return words
+    x0, y0, y1 = min(w["x0"] for w in mark) - 45, min(w["top"] for w in mark) - 22, max(w["bottom"] for w in mark) + 28
+    if x0 < 0.3 * width and len(mark) < 2:
+        return words
+    return [w for w in words if not (w["x0"] >= x0 and w["top"] >= y0 and w["bottom"] <= y1)]
+
+
+# ============================================================================
+# BÁO CÁO TÀI CHÍNH: bảng số không có đường kẻ, trang nằm ngang, đối chiếu phép cộng
+# ============================================================================
+# ============================================================================
+# Báo cáo tài chính: bảng số không kẻ khung (chỉ có các cột số thẳng mép phải)
+# ============================================================================
+BIG_NUMBER = re.compile(r"^[(\[{]?-?\d{1,3}([.,:;]?\d{3})+[)\]}]?[.,]?$")
+DATE_LIKE = re.compile(r"\d{1,2}/\d{1,2}/\d{2,4}|/20\d\d")
+FIN_WHITELIST = "-c tessedit_char_whitelist=0123456789.,()%-"
+
+
+def fin_number(text):
+    """Chữ OCR của một ô số -> (dạng chuẩn 1.234.567 | (1.234.567) | 12,34%, trọng số) hoặc (None, 0)."""
+    t = text.replace(" ", "").strip("'`\"“”‘’|_*~")
+    if t in ("-", "–", "—"):
+        return "-", 0.6
+    m = re.fullmatch(r"(\d{1,3})[.,](\d{1,2})%", t) or re.fullmatch(r"(\d{1,3})()%", t)
+    if m:
+        return m.group(1) + ("," + m.group(2) if m.group(2) else "") + "%", 1.0
+    m = re.fullmatch(r"(\d{1,3})[.,](\d{2})\.?", t)
+    if m:
+        return m.group(1) + "," + m.group(2), 0.5
+    neg = t[:1] in "([{" or t[-1:] in ")]}"
+    both = t[:1] in "([{" and t[-1:] in ")]}"
+    core = t.strip("()[]{}").rstrip(".,-").lstrip(".,-")
+    if re.fullmatch(r"\d{1,3}([.,:;]\d{3})+", core):
+        weight = 1.0 if both or not neg else 0.8
+    elif re.fullmatch(r"[\d.,:;]+", core) and sum(ch.isdigit() for ch in core) >= 4 and len(re.findall(r"[.,:;]", core)) <= 3:
+        weight = 0.35  # sót hoặc lệch dấu phân cách
+    elif re.fullmatch(r"\d{1,3}", core):
+        weight = 0.6
+    else:
+        return None, 0.0
+    digits = re.sub(r"\D", "", core)
+    if len(digits) > 1 and digits[0] == "0":
+        return None, 0.0
+    grouped = f"{int(digits):,}".replace(",", ".")
+    return (f"({grouped})" if neg else grouped), weight
+
+
+def fin_value(text):
+    """Dạng chuẩn -> số (None nếu là phần trăm / trống)."""
+    if text == "-":
+        return 0
+    if not text or "%" in text or "," in text:
+        return None
+    v = int(re.sub(r"\D", "", text))
+    return -v if text[0] == "(" else v
+
+
+def _near_groups(values, tol):
+    groups = []
+    for v in sorted(values):
+        if groups and v - groups[-1][-1] <= tol:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return groups
+
+
+def find_number_blocks(words, tables_px):
+    """Tìm các bảng số không kẻ khung. words: chữ OCR (tọa độ điểm ảnh). Trả về [{"cols", "rows", "head", "top", "bottom", "h"}]."""
+    items = [{"text": w["text"], "x0": w["px"][0], "top": w["px"][1], "x1": w["px"][2], "bottom": w["px"][3]} for w in words]
+    items = [w for w in items if not any(t[0] <= (w["x0"] + w["x1"]) / 2 <= t[2] and t[1] <= (w["top"] + w["bottom"]) / 2 <= t[3] for t in tables_px)]
+    percent = {id(w) for w in items if re.fullmatch(r"\d{1,3}[.,]\d{1,2}%", w["text"])}
+    big = [w for w in items if BIG_NUMBER.match(w["text"]) and re.search(r"[.,:;]\d{3}|\d{5}", w["text"])
+           and not re.match(r"\W*\d{1,2}\D\d{1,2}\D20\d\d\b", w["text"])]
+    if len(big) < 4:
+        return []
+    h = float(np.median([w["bottom"] - w["top"] for w in big]))
+    ids = {id(w) for w in big} | percent
+    left = min(w["x0"] for w in items)
+    lines = []
+    for l in group_lines(items):
+        ws = [w for s in l["segments"] for w in s]
+        nums = [w for w in ws if id(w) in ids]
+        # số nằm trong câu văn không phải là số của bảng: phải đứng riêng một cụm hoặc sát mép cột
+        alone = [w for s in l["segments"] for w in s if id(w) in ids and sum(any(c.isalpha() for c in o["text"]) for o in s) <= 1]
+        rest = [w for w in ws if id(w) not in ids and any(ch.isalpha() for ch in w["text"])]
+        lines.append({"ty": float(np.median([(w["top"] + w["bottom"]) / 2 for w in rest])) if rest else None,
+                      "y": float(np.median([(w["top"] + w["bottom"]) / 2 for w in (nums or ws)])), "ws": ws, "segs": l["segments"], "nums": alone})
+    right_edges = [w["x1"] for l in lines for w in l["nums"]]
+    if len(right_edges) < 4:
+        return []
+    blocks, cur = [], None
+
+    def close():
+        nonlocal cur
+        if cur and sum(len(l["nums"]) for l in cur["lines"]) >= 3:
+            blocks.append(cur)
+        cur = None
+
+    first_col = min((w["x0"] for l in lines for w in l["nums"]))
+    pending = []  # các dòng chưa thuộc bảng nào: có thể là tiêu đề cột
+    for l in lines:
+        area = [s for s in l["segs"] if (s[0]["x0"] + s[-1]["x1"]) / 2 > first_col]
+        if l["nums"]:
+            if cur and l["y"] - cur["last"] > 7 * h:
+                close()
+            if cur is None:
+                cur = {"lines": [], "head": pending[-6:], "last": l["y"]}
+            if not cur["lines"] and pending and l["y"] - pending[-1]["y"] < 2.4 * h and pending[-1]["ws"][-1]["x1"] < l["nums"][0]["x0"] and re.match(r"[a-zà-ỹđ(]", l["ws"][0]["text"]) and l["ws"][0]["x0"] < left + 6 * h:
+                cur["lines"].append(pending[-1])  # nửa đầu của nhãn dòng thứ nhất
+            cur["lines"].append(l)
+            cur["last"] = l["y"]
+            pending = []
+            continue
+        text = " ".join(w["text"] for w in l["ws"])
+        prose = any(s[-1]["x1"] - s[0]["x0"] > 0.6 * (max(right_edges) - left) and s[-1]["x1"] > first_col + 2 * h for s in l["segs"])
+        heads = bool(DATE_LIKE.search(text)) and bool(area)
+        if cur and (prose or heads):
+            close()
+        if cur:
+            cur["lines"].append(l)
+        pending.append(l)
+    close()
+    out = []
+    for b in blocks:
+        tail = None
+        while b["lines"] and not b["lines"][-1]["nums"]:
+            tail = b["lines"].pop()
+        if tail and tail["y"] - b["lines"][-1]["y"] < 2.2 * h and re.match(r"[a-zà-ỹđ(]", tail["ws"][0]["text"]) and tail["ws"][0]["x1"] < b["lines"][-1]["nums"][0]["x0"]:
+            b["lines"].append(tail)  # nửa sau của nhãn dòng cuối
+        nums = [w for l in b["lines"] for w in l["nums"]]
+        groups = _near_groups([w["x1"] for w in nums], 0.75 * h)
+        n_rows = sum(bool(l["nums"]) for l in b["lines"])
+        # cột số đầu tiên dính liền với nhãn ("Số dư đầu kỳ 70.213.619"): số cuối cụm, thẳng mép phải với nhau
+        lo = min(w["x0"] for w in nums)
+        stuck = [(l, s[-1]) for l in b["lines"] if l["nums"] for s in l["segs"] if len(s) > 1 and s[-1]["x1"] < lo and re.search(r"\d{1,3}(?:\.\d{3})+$", s[-1]["text"])]
+        for g in _near_groups([w["x1"] for _, w in stuck], 0.75 * h):
+            if len(g) >= 3:
+                for l, w in stuck:
+                    if g[0] <= w["x1"] <= g[-1]:
+                        l["nums"].append(w)
+                nums = [w for l in b["lines"] for w in l["nums"]]
+                groups = _near_groups([w["x1"] for w in nums], 0.75 * h)
+        cols = []
+        for g in groups:
+            mine = [w for w in nums if g[0] <= w["x1"] <= g[-1]]
+            if len(mine) >= 2 or n_rows <= 3:
+                cols.append([min(w["x0"] for w in mine), max(w["x1"] for w in mine)])
+        merged = []
+        for c in cols:  # hai nhóm chồng nhau là một cột (số âm có ngoặc thò ra)
+            if merged and c[0] < merged[-1][1] - 0.2 * h:
+                merged[-1] = [min(merged[-1][0], c[0]), max(merged[-1][1], c[1])]
+            else:
+                merged.append(c)
+        if not merged:
+            continue
+        for l in b["lines"]:  # dòng chỉ có số nhỏ (317, 49,50%, dấu gạch) nhưng nằm đúng cột số
+            if not l["nums"]:
+                small = [w for w in l["ws"] if re.fullmatch(r"[(]?\d{1,3}(?:[.,]\d{1,2})?%?[)]?|[-–—]", w["text"])
+                         and any(c[0] - h <= w["x0"] and abs(w["x1"] - c[1]) < 1.2 * h for c in merged)]
+                if len(small) >= 2 or small and len(merged) == 1:
+                    l["nums"] = small
+                    l["y"] = float(np.median([(w["top"] + w["bottom"]) / 2 for w in small]))
+        width = float(np.median([c[1] - c[0] for c in merged]))
+        lone = [w for l in b["lines"] for w in l["ws"] if re.fullmatch(r"[-–—_]", w["text"]) and w["x0"] > left + 8 * h
+                and not any(c[0] - 0.6 * h < (w["x0"] + w["x1"]) / 2 < c[1] + 0.6 * h for c in merged)]
+        for g in _near_groups([(w["x0"] + w["x1"]) / 2 for w in lone], 0.6 * h):  # cột toàn dấu gạch, hoặc gần hết là dấu gạch
+            mid = float(np.median(g))
+            span = [mid - width / 2, mid + width / 2]
+            for w in (w for l in b["lines"] for w in l["ws"]):
+                if sum(ch.isdigit() for ch in w["text"]) >= 4 and w["x0"] < mid < w["x1"] and w["x1"] - w["x0"] < 1.6 * width:
+                    span = [min(span[0], w["x0"]), max(span[1], w["x1"])]
+            if len(g) >= 3 and not any(span[0] < c[1] and span[1] > c[0] for c in merged) and not any(
+                    sum(ch.isalpha() for ch in w["text"]) >= 2 and sum(ch.isdigit() for ch in w["text"]) < 4 and w["x0"] < span[1] and w["x1"] > span[0] for l in b["lines"] if l["nums"] for w in l["ws"]):
+                merged.append(span)
+        merged.sort()
+        rows = [float(np.median(g)) for g in _near_groups([l["y"] for l in b["lines"] if l["nums"]], 0.35 * h)]
+        out.append({"cols": merged, "rows": rows, "lines": b["lines"], "head": b["head"], "h": h})
+    return out
+
+
+GOOD_DATE = re.compile(r"(?:0[1-9]|[12]\d|3[01])/(?:0[1-9]|1[0-2])/20[0-4]\d")
+
+
+def head_segments(b, height):
+    """Các cụm chữ làm tiêu đề cột nằm ngay trên hàng số đầu tiên, kèm danh sách cột mà nó phủ."""
+    cols, h, out = b["cols"], b["h"], []
+    mids = [cols[0][0] - 1.5 * h] + [(a[1] + c[0]) / 2 for a, c in zip(cols, cols[1:])] + [cols[-1][1] + 2.5 * h]
+    y = b["rows"][0]
+    for l in reversed(b["head"]):
+        text = " ".join(w["text"] for w in l["ws"])
+        segs = [s for s in l["segs"] if (s[0]["x0"] + s[-1]["x1"]) / 2 > mids[0]]
+        if y - l["y"] > 4.5 * h or re.search(r"[đd][ơo]n v[ịi]|tri[ệe]u", text, re.I):
+            break
+        if re.search(r"bao cao tai chinh|giua nien do|quy .{0,6}nam 20\d\d$", bare(text).lower()) and not DATE_LIKE.search(text) or re.match(r"\W*(\d{1,2}(\.\d+)*|[IVX]+)\s*[.)]\s*\D", text):
+            break
+        segs = [s for s in segs if s[0]["x0"] > b["left"] + 0.5 * (mids[0] - b["left"])]
+        if not segs:
+            y = l["y"]
+            continue
+        # một dòng OCR dính nhiều cột: tách theo ranh giới cột
+        pieces = []
+        for s in segs:
+            part = [s[0]]
+            for a, w in zip(s, s[1:]):
+                if any(a["x1"] <= m + 6 and w["x0"] >= m - 6 for m in mids[1:-1]) and w["x0"] - a["x1"] > 0.25 * h:
+                    pieces.append(part)
+                    part = [w]
+                else:
+                    part.append(w)
+            pieces.append(part)
+        for s in pieces:
+            x0, x1 = s[0]["x0"], s[-1]["x1"]
+            cover = [j for j in range(len(cols)) if min(x1, mids[j + 1]) - max(x0, mids[j]) > 0.3 * min(x1 - x0, mids[j + 1] - mids[j])]
+            words = " ".join(w["text"] for w in s)
+            if cover and sum(ch.isalnum() for ch in words) >= 2:
+                out.append({"px": (x0, min(w["top"] for w in s), x1, max(w["bottom"] for w in s)), "cols": cover, "text": words, "y": l["y"]})
+        y = l["y"]
+    return sorted(out, key=lambda s: s["y"])
+
+
+def fill_given_words(blocks, words):
+    items = [{"text": w["text"], "x0": w["px"][0], "top": w["px"][1], "x1": w["px"][2], "bottom": w["px"][3], "conf": 100, "px": w["px"]} for w in words]
+    for b in blocks:
+        h, cols = b["h"], b["cols"]
+        for r in b["table"]:
+            row = sorted((w for w in items if abs((w["top"] + w["bottom"]) / 2 - r["y"]) < 0.5 * h), key=lambda w: w["x0"])
+            r["label"] = [w for w in row if (w["x0"] + w["x1"]) / 2 < b["text_end"] and w["x0"] >= b["left"] - 2]
+            if b["note"]:
+                r["note"] = next((w["text"] for w in row if b["note"][0] <= (w["x0"] + w["x1"]) / 2 <= b["note"][1] and re.fullmatch(r"[\w.()]{1,6}", w["text"])), "")
+            for j, (x0, x1) in enumerate(cols):
+                text = "".join(w["text"] for w in row if x0 - 0.8 * h <= (w["x0"] + w["x1"]) / 2 <= x1 + 0.5 * h)
+                value = fin_number(text)[0] if text else None
+                r["cells"][j] = {"text": value, "doubt": bool(text) and value is None, "alts": []} if text else None
+
+
+def read_number_blocks(clean, words, tables_px, given=False):
+    """Đọc kỹ các bảng số không kẻ khung: mỗi ô số, mỗi dòng chữ được cắt riêng và đọc nhiều lượt.
+    given=True: PDF có sẵn chữ thật nên chỉ xếp chữ vào ô, không OCR."""
+    blocks = find_number_blocks(words, tables_px)
+    if not blocks:
+        return []
+    if given:
+        clean = np.full((int(max(w["px"][3] for w in words)) + 50, int(max(w["px"][2] for w in words)) + 50), 255, np.uint8)
+    H, W = clean.shape
+    white = clean.copy()
+    white[white > 190] = 255
+    num_jobs, text_jobs, head_jobs = [], [], []
+
+    def tidy_crop(img, x0, x1, y, up, down):
+        """Cắt quanh một dòng và xóa mẩu chữ của dòng trên/dưới lẹm vào."""
+        a, b = max(0, int(y - up)), min(H, int(y + down))
+        x0, x1 = max(0, int(x0)), min(W, int(x1))
+        crop = img[a:b, x0:x1].copy()
+        if not crop.size:
+            return None
+        mid = y - a
+        for cx0, cy0, cx1, cy1, n, _ in components(crop < 170):
+            if (cy0 <= 1 and cy1 < mid - 2) or (cy1 >= crop.shape[0] - 1 and cy0 > mid + 4) or cx1 - cx0 > 60 and cy1 - cy0 < 0.35 * h:
+                crop[cy0:cy1, cx0:cx1] = 255
+        return (crop, x0, a) if (crop < 140).any() else None
+
+    for b in blocks:
+        h, cols = min(b["h"], 40), b["cols"]
+        ys = sorted(set(b["rows"]) | {l["y"] for l in b["lines"]})
+        merged = []
+        for y in ys:  # dòng chữ và dòng số cùng hàng
+            if merged and y - merged[-1][-1] <= 0.45 * h:
+                merged[-1].append(y)
+            else:
+                merged.append([y])
+        rows = []
+        for g in merged:
+            own = [r for r in b["rows"] if g[0] - 1 <= r <= g[-1] + 1]
+            ty = [l["ty"] for l in b["lines"] if g[0] - 1 <= l["y"] <= g[-1] + 1 and l["ty"] is not None]
+            y = own[0] if own else float(np.mean(g))
+            rows.append({"y": y, "num": bool(own), "ty": ty[0] if own and ty and 0.2 * h < abs(ty[0] - y) < 1.2 * h else y})
+        def column_ink(y):  # dòng chưa thấy số: nhìn mực trong từng cột (số bị OCR bỏ sót, dấu gạch)
+            seen = 0
+            for x0, x1 in cols:
+                crop = white[max(0, int(y - 0.6 * h)):int(y + 0.6 * h), max(0, int(x0 - 0.4 * h)):int(x1 + 0.4 * h)]
+                parts = [c for c in components(crop < 150) if abs((c[1] + c[3]) / 2 - 0.6 * h) < 0.3 * h] if crop.size else []
+                digits = [c for c in parts if 0.4 * h < c[3] - c[1] < 1.1 * h and c[2] - c[0] < 1.2 * h]
+                dash = [c for c in parts if c[3] - c[1] < 0.25 * h and 0.15 * h < c[2] - c[0] < 0.8 * h]
+                seen += len(digits) >= 2 or len(parts) == len(dash) == 1
+            return seen >= max(1, 0.5 * len(cols)) and (seen >= 2 or len(cols) == 1)
+
+        dates = [(w["px"][1] + w["px"][3]) / 2 for w in words if GOOD_DATE.search(w["text"]) and w["px"][2] > cols[0][0]]
+        if rows and rows[0]["num"] and any(abs(rows[0]["y"] - y) < 0.5 * h for y in dates):
+            top = rows.pop(0)["y"]  # dòng tiêu đề có ngày tháng bị nhận nhầm là số
+            b["rows"] = [y for y in b["rows"] if y > top + 2] or b["rows"]
+            for l in group_lines([w for w in ({"text": w["text"], "x0": w["px"][0], "top": w["px"][1], "x1": w["px"][2], "bottom": w["px"][3]} for w in words) if abs((w["top"] + w["bottom"]) / 2 - top) < 0.6 * h]):
+                b["head"] = b["head"] + [{"y": top, "ws": [w for g in l["segments"] for w in g], "segs": l["segments"], "nums": [], "ty": None}]
+        for r in rows:
+            if not r["num"] and not given and column_ink(r["y"]) and not any(abs(r["y"] - y) < 0.5 * h for y in dates):
+                r["num"] = True
+        b["table"] = rows
+        first = cols[0][0] - 0.8 * h
+        texts = [w for l in b["lines"] for w in l["ws"] if (w["x0"] + w["x1"]) / 2 < first]
+        b["left"] = min((w["x0"] for w in texts), default=first) - 0.3 * h
+        # cột "Thuyết minh": số một hai chữ số đứng riêng, thẳng cột, ngay trước cột số đầu
+        small = [w for l in b["lines"] for s in l["segs"][1:] for w in s if len(s) == 1 and re.fullmatch(r"[\dlI\"]{1,2}", w["text"]) and w["x1"] < first
+                 and w["x0"] > b["left"] + 0.45 * (first - b["left"])]
+        near = max(_near_groups([(w["x0"] + w["x1"]) / 2 for w in small], 1.2 * h), key=len, default=[])
+        if any(re.fullmatch(r"0\d", w["text"]) for w in small) or any(re.fullmatch(r"M[ãaáâ]", w["text"]) for l in b["head"] for w in l["ws"]):
+            near = []  # đó là cột "Mã số", tách sau
+        title = [] if not near and small else [w for l in b["head"] for w in l["ws"] if re.match(r"thuy[eếềểê]t|minh$", w["text"], re.I) and w["x0"] > b["left"] + 0.4 * (first - b["left"]) and w["x1"] < first + 2 * h]
+        b["note"] = None
+        if len(near) >= 2 or (near and title) or len(title) >= 2:
+            mid = float(np.median(near)) if near else float(np.median([(w["x0"] + w["x1"]) / 2 for w in title]))
+            b["note"] = (mid - 1.2 * h, mid + 1.2 * h)
+        text_end = (b["note"][0] - 0.1 * h) if b["note"] else first
+        for i, r in enumerate(rows):
+            up = min(0.75 * h, (r["y"] - rows[i - 1]["y"]) * 0.62) if i else 0.75 * h
+            down = min(0.75 * h, (rows[i + 1]["y"] - r["y"]) * 0.62) if i + 1 < len(rows) else 0.75 * h
+            r["cells"] = [None] * len(cols)
+            for j, (x0, x1) in enumerate(cols):
+                lo = max(x0 - 0.8 * h, cols[j - 1][1] + 0.15 * h if j else 0)
+                hi = min(x1 + 0.5 * h, cols[j + 1][0] - 0.1 * h if j + 1 < len(cols) else W)
+                if r["num"]:
+                    got = tidy_crop(white, lo, hi, r["y"], up, down)
+                    raw = tidy_crop(clean, lo, hi, r["y"], up, down)
+                    if got and raw:
+                        num_jobs.append((r, j, got, raw))
+            up, down = min(0.95 * h, up * 1.35), min(0.95 * h, down * 1.35)
+            got = tidy_crop(white, b["left"], text_end, r["ty"], up, down)
+            if got:
+                text_jobs.append((r, "label", got))
+            if b["note"] and r["num"]:
+                got = tidy_crop(white, *b["note"], r["y"], up, down)
+                if got:
+                    text_jobs.append((r, "note", got))
+        b["text_end"] = text_end
+        b["heads"] = head_segments(b, H)
+        for seg in b["heads"]:
+            x0, y0, x1, y1 = seg["px"]
+            pad = 0.35 * h
+            crop = white[max(0, int(y0 - 0.3 * h)):int(y1 + 0.3 * h), max(0, int(x0 - pad)):int(x1 + pad)]
+            if crop.size:
+                head_jobs.append((seg, (crop, 0, 0)))
+    if given:
+        fill_given_words(blocks, words)
+        return blocks
+    eng = "eng" if has_english() else "vie"
+    numbers = [n for n in num_jobs if not is_dash_cell(n[2][0])]
+    for r, j, got, _ in num_jobs:
+        if is_dash_cell(got[0]):
+            r["cells"][j] = {"text": "-", "doubt": False, "alts": []}
+    whites, raws = [n[2] for n in numbers], [n[3] for n in numbers]
+    reads = [_start_cell_reads(whites, [(1.0, 0, FIN_WHITELIST), (0.75, 0, FIN_WHITELIST), (0.5, 0, FIN_WHITELIST), (1.0, 1.5, FIN_WHITELIST)], eng),
+             _start_cell_reads(raws, [(1.0, 0, ""), (0.75, 0, "")], eng)] if numbers else []
+    labels = [t for t in text_jobs if t[1] == "label"]
+    notes = [t for t in text_jobs if t[1] == "note"]
+    text_reads = _start_cell_reads([t[2] for t in labels], [(1.0, 0, ""), (0.75, 0, ""), (0.6, 0, ""), (0.75, 1.5, "")]) if labels else list
+    note_reads = _start_cell_reads([t[2] for t in notes], [(1.0, 0, "-c tessedit_char_whitelist=0123456789"), (0.75, 0, "-c tessedit_char_whitelist=0123456789"), (0.75, 1.5, "-c tessedit_char_whitelist=0123456789")], eng) if notes else list
+    head_reads = _start_cell_reads([j[1] for j in head_jobs], [(1.0, 0, ""), (0.75, 0, ""), (0.6, 0, "")]) if head_jobs else list
+    results = [list(a) + list(b) for a, b in zip(*[r() for r in reads])] if reads else []
+    for (r, j, got, _), cell in zip(numbers, results):
+        r["cells"][j] = vote_number(cell)
+        if r["cells"][j]["text"] is None:  # chỉ có một nét ngang nhỏ: dấu gạch "không phát sinh"
+            marks = [c for c in components(got[0] < 170) if c[4] >= 12]
+            if marks and all(c[3] - c[1] <= 14 and c[2] - c[0] <= 40 for c in marks) and len(marks) <= 2:
+                r["cells"][j] = {"text": "-", "doubt": False, "alts": []}
+        r["cells"][j]["px"] = (got[1], got[2], got[1] + got[0].shape[1], got[2] + got[0].shape[0])
+    for (r, _, got), options in zip(labels, text_reads()):
+        r["label"] = max(options, key=lambda o: sum(w["conf"] * len(w["text"]) for w in o) - 25 * sum(len(w["text"]) for w in o), default=[])
+        r["options"] = options
+    letters = lambda ws: sum(ch.isalpha() for w in ws or [] for ch in w["text"])
+    wide = []
+    for b in blocks:
+        for k, r in enumerate(b["table"]):
+            near = [o for o in b["table"][max(0, k - 1):k + 2] if not o["num"] and abs(o["y"] - r["y"]) < 1.3 * b["h"] and letters(o.get("label")) >= 4]
+            if r["num"] and letters(r.get("label")) < 3 and not near:
+                got = tidy_crop(white, b["left"], b["text_end"], r["y"], 1.65 * b["h"], 1.65 * b["h"])
+                if got and (got[0] < 150).mean() > 0.004:
+                    page = [w for w in words if w["px"][0] >= b["left"] - 2 and w["px"][2] < b["text_end"] and abs((w["px"][1] + w["px"][3]) / 2 - r["y"]) < 1.1 * b["h"]]
+                    wide.append((r, got, page))
+    if wide:  # số nằm giữa hai dòng nhãn: lấy cả hai dòng
+        for (r, _, page), options in zip(wide, _start_cell_reads([g for _, g, _ in wide], [(1.0, 0, ""), (0.75, 0, "")])()):
+            best = None
+            for o in list(options) + [page]:
+                lines = group_lines([{**w, "x0": w["px"][0], "top": w["px"][1], "x1": w["px"][2], "bottom": w["px"][3]} for w in o])
+                o = [w for l in lines for g in l["segments"] for w in g]
+                rank = (_name_score(" ".join(w["text"] for w in o)), letters(o))
+                if letters(o) >= 4 and (best is None or rank > best[0]):
+                    best = (rank, o)
+            if best:
+                r["label"] = best[1]
+    for (seg, _), options in zip(head_jobs, head_reads()):
+        texts = [" ".join(w["text"] for w in o) for o in options] + [seg["text"]]
+        confs = [float(np.mean([w["conf"] for w in o])) if o else 0 for o in options] + [30]
+        seg["text"] = max(zip(texts, confs), key=lambda t: (bool(t[0]), len(GOOD_DATE.findall(t[0].replace(" ", ""))), Counter(texts)[t[0]] >= 2, t[1]))[0]
+    for (r, _, _), options in zip(notes, note_reads()):
+        votes = Counter(t for t in ("".join(w["text"] for w in o) for o in options) if re.fullmatch(r"[1-9]\d?", t))
+        r["note"] = max(votes, key=lambda t: (len(t) * (votes[t] > 0), votes[t])) if votes else ""
+    return blocks
+
+
+def vote_number(reads):
+    """Chốt một ô số từ nhiều lượt đọc: {"text", "doubt", "alts"}."""
+    score, sign, seen = {}, 0.0, Counter()
+    for words in reads:
+        text = "".join(w["text"] for w in sorted(words, key=lambda w: w["px"][0]))
+        value, weight = fin_number(text)
+        if value is None:
+            continue
+        key = value.strip("()")
+        points = weight * (0.3 + float(np.mean([max(w["conf"], 0) for w in words])) / 100)
+        score[key] = score.get(key, 0) + points
+        seen[key] += 1
+        sign += points if value[0] == "(" else -points
+    if not score:
+        return {"text": None, "doubt": True, "alts": []}
+    ranked = sorted(score, key=lambda k: -score[k])
+    best = ranked[0]
+    total = sum(score.values())
+    sure = score[best] >= 0.6 * total and seen[best] >= 3
+    wrap = (lambda t: f"({t})" if t != "-" and "," not in t and "%" not in t else t) if sign > 0 else (lambda t: t)
+    return {"text": wrap(best), "doubt": not sure, "alts": [wrap(t) for t in ranked[1:6]]}
+
+
+# ---- Từ các khối số thành bảng gọn: STT | Chỉ tiêu | Thuyết minh | các cột số
+ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX"]
+FIN_WORDS = [(re.compile(p), r) for p, r in (
+    (r"[Tt]r[aáo]ng k[ỳýy]\b", "Trong kỳ"), (r"điểu lệ", "điều lệ"), (r"\bvỗn\b", "vốn"), (r"quy đỗi", "quy đổi"), (r"hồi đoái", "hối đoái"), (r"^lệch tỷ giá", "Chênh lệch tỷ giá"), (r"^T[ẳắẵăỏõ]ng$", "Tổng"), (r"\b[LI][aâăuũ]y k[ểếêe] đầu", "Lũy kế đầu"), (r"đ[éếe][anu]\b", "đến"),
+    (r"\b([Cc])h[ỉíì]\s*ph[íìỉị]", r"\1hi phí"), (r"\b([Tt])iền ch[ỉí] ", r"\1iền chi "), (r"\b([Tt])hư nhập", r"\1hu nhập"), (r"thay đ[ỗồô]i", "thay đổi"),
+    (r"\b([Cc])[ỗồố] đông", r"\1ổ đông"), (r"\b([Cc])[ỗồố] phiếu", r"\1ổ phiếu"), (r"\b([Cc])[ỗồố] phần", r"\1ổ phần"), (r"\b([Cc])[ỗồố] tức", r"\1ổ tức"),
+    (r"L[ãấâä][iUuí]?[/ ]?[UI/]*\s*l[ỗễôồ]", "Lãi/lỗ"), (r"[đĐ]ịch vụ", "dịch vụ"), (r"\bngh[ỉí] ngờ", "nghi ngờ"), (r"\bmắt vốn", "mất vốn"),
+    (r"\bT[iíìI][êềếểễ]n(?= (?:gửi|tệ|mặt|thu|chi|lãi)|,)", "Tiền"), (r"\bti[êểễếẻ]n tệ", "tiền tệ"), (r"\b([Bb])[ăâ]ng (?=vàng|VND|ngoại)", r"\1ằng "),
+    (r"\b([Cc])hứng kho[aảãạ]n", r"\1hứng khoán"), (r"(phụ|trợ) c[ắăâ]p", r"\1 cấp"), (r"\bCh[ỉí] (?=lương|khác|về|cho|hoạt|trợ|nộp|trả|tài)", "Chi "),
+    (r"các khoản ch[ỉí] đóng", "các khoản chi đóng"), (r"([Tt])ài sản c[ổô] định", r"\1ài sản cố định"), (r"kh[ẩâ]u hao", "khấu hao"), (r"gi[ẤẨAẢ]y", "giấy"),
+    (r"([Gg])iao địch", r"\1iao dịch"), (r"phải sinh", "phái sinh"), (r"chuyên đùng", "chuyên dùng"), (r"kỷ hạn", "kỳ hạn"), (r"lcỳ hạn", "kỳ hạn"), (r"\bđưới\b", "dưới"),
+    (r"\b1ỗ\b", "lỗ"), (r"Thặng dự", "Thặng dư"), (r"\bV[âấẫẩeế]n(?= (?:kinh|kịnh|đầu|điều|khác|CP|góp|cổ|chủ|do|dc))", "Vốn"), (r"\bkịnh doanh", "kinh doanh"),
+    (r"\bđo (?=các|xử)", "do "), (r"\bdc-các", "do các"), (r"\bbướn\b", "buôn"), (r"cổ phiểu", "cổ phiếu"), (r"^Che thuê", "Cho thuê"), (r"dài bạn", "dài hạn"),
+    (r"^Đự", "Dự"), (r"\bT\wng\s*/\s*\(Giảm\)", "Tăng/(Giảm)"), (r"^\(Tang\)", "(Tăng)"), (r"\bt\w{1,3}ng v[ấẫâố]n điều lệ", "tăng vốn điều lệ"), (r"^Ch\wa cổ tức", "Chia cổ tức"), (r"liên đoanh", "liên doanh"), (r"\.+$", ""), (r"tín đụng", "tín dụng"), (r"\btải (chính|sản)", r"tài \1"), (r"^Tai (?=\d)", "Tại "), (r"(\d\d/\d\d/20\d\d) \d$", r"\1"), (r"\s¬$", ""), (r"\bGi[áa] g[^ốồ\s]c\b", "Giá gốc"), (r"\btiễn$", "tiền"), (r"đoanh\b", "doanh"), (r"chứng khoản\b", "chứng khoán"), (r"đài hạn", "dài hạn"),
+    (r"\bđự phòng", "dự phòng"), (r"[Tt]ỏng", "Tổng"), (r"T[ỎÔỐỒ]NG\b", "TỔNG"), (r"\s+([,;.)])", r"\1"), (r"-\s*$", ""), (r"thực thu/thực ch[ỉí]", "thực thu/thực chi"),
+    (r"^[_\-–—.:'`‘’“”\s]+(?=[A-ZĐÀ-Ỹ(])", ""))]
+
+# Tên chỉ tiêu theo mẫu biểu báo cáo tài chính (tổ chức tín dụng và doanh nghiệp): chữ OCR gần giống thì đưa về đúng tên
+FIN_ITEMS = """Tiền mặt, vàng bạc, đá quý|Tiền gửi tại Ngân hàng Trung ương|Tiền gửi tại Ngân hàng Nhà nước|Tiền, vàng gửi tại và cho vay TCTD khác|Tiền, vàng gửi tại TCTD khác|Cho vay các TCTD khác
+Dự phòng rủi ro cho vay các TCTD khác|Chứng khoán kinh doanh|Dự phòng giảm giá chứng khoán KD|Dự phòng rủi ro chứng khoán kinh doanh|Các công cụ tài chính phái sinh và các tài sản tài chính khác|Cho vay khách hàng|Dự phòng rủi ro cho vay khách hàng
+Chứng khoán đầu tư|Chứng khoán đầu tư sẵn sàng để bán|Chứng khoán đầu tư giữ đến ngày đáo hạn|Dự phòng giảm giá chứng khoán đầu tư|Dự phòng rủi ro chứng khoán đầu tư|Góp vốn, đầu tư dài hạn|Vốn góp liên doanh|Đầu tư vào công ty liên kết|Đầu tư vào công ty con|Đầu tư dài hạn khác|Dự phòng giảm giá đầu tư dài hạn
+Tài sản cố định|Tài sản cố định hữu hình|Tài sản cố định thuê tài chính|Tài sản cố định vô hình|Nguyên giá TSCĐ|Hao mòn TSCĐ|Bất động sản đầu tư|Tài sản có khác|Các khoản phải thu|Các khoản lãi, phí phải thu|Tài sản thuế TNDN hoãn lại|Các khoản dự phòng rủi ro cho các tài sản Có nội bảng khác|TỔNG TÀI SẢN CÓ|TỔNG TÀI SẢN
+Nợ phải trả và vốn chủ sở hữu|Các khoản nợ Chính phủ và Ngân hàng Trung ương|Các khoản nợ Chính phủ và Ngân hàng Nhà nước|Tiền gửi và vay các TCTD khác|Tiền gửi của các TCTD khác|Vay các TCTD khác|Tiền gửi của khách hàng|Các công cụ tài chính phái sinh và các công nợ tài chính khác|Vốn tài trợ, uỷ thác đầu tư, cho vay mà TCTD chịu rủi ro
+Phát hành giấy tờ có giá|Các khoản nợ khác|Các khoản lãi, phí phải trả|Thuế TNDN hoãn lại phải trả|Các khoản phải trả và công nợ khác|Dự phòng rủi ro khác|Vốn và các quỹ|Vốn của TCTD|Vốn điều lệ|Vốn đầu tư XDCB|Thặng dư vốn cổ phần|Cổ phiếu quỹ|Cổ phiếu ưu đãi|Vốn khác|Quỹ của TCTD|Chênh lệch tỷ giá hối đoái|Chênh lệch đánh giá lại tài sản|Lợi nhuận chưa phân phối|Lợi ích của cổ đông không kiểm soát|TỔNG NỢ PHẢI TRẢ|TỔNG NỢ PHẢI TRẢ VÀ VỐN CHỦ SỞ HỮU
+Bảo lãnh vay vốn|Cam kết giao dịch hối đoái|Cam kết mua ngoại tệ|Cam kết bán ngoại tệ|Cam kết giao dịch hoán đổi đến|Cam kết giao dịch hoán đổi đi|Cam kết giao dịch hoán đổi|Cam kết giao dịch tương lai|Cam kết trong nghiệp vụ L/C|Bảo lãnh khác|Các cam kết khác|Lãi cho vay và phí phải thu chưa thu được|Nợ khó đòi đã xử lý|Nợ gốc của các khoản nợ khó đòi đã xử lý|Nợ lãi của các khoản nợ khó đòi đã xử lý|Tài sản và chứng từ khác
+Thu nhập lãi và các khoản thu nhập tương tự|Chi phí lãi và các chi phí tương tự|Thu nhập lãi thuần|Thu nhập từ hoạt động dịch vụ|Chi phí hoạt động dịch vụ|Lãi/lỗ thuần từ hoạt động dịch vụ|Lãi/lỗ thuần từ hoạt động kinh doanh ngoại hối|Lãi/lỗ thuần từ hoạt động mua bán chứng khoán kinh doanh|Lãi/lỗ thuần từ hoạt động mua bán chứng khoán đầu tư|Thu nhập từ hoạt động khác|Chi phí hoạt động khác|Lãi/lỗ thuần từ hoạt động khác|Thu nhập từ góp vốn mua cổ phần|Chi phí hoạt động|Lợi nhuận thuần từ hoạt động kinh doanh trước chi phí dự phòng rủi ro tín dụng|Chi phí dự phòng rủi ro tín dụng|Chi phí/hoàn nhập dự phòng rủi ro tín dụng|Tổng lợi nhuận trước thuế|Chi phí thuế TNDN hiện hành|Chi phí thuế TNDN hoãn lại|Chi phí thuế TNDN|Lợi nhuận sau thuế|Lợi nhuận còn lại của Ngân hàng|Lãi cơ bản trên cổ phiếu
+Lưu chuyển tiền từ hoạt động kinh doanh|Thu nhập lãi và các khoản thu nhập tương tự nhận được|Chi phí lãi và các khoản chi phí tương đương đã trả|Chi phí lãi và các khoản chi phí tương đương|Thu nhập từ hoạt động dịch vụ nhận được|Chênh lệch số tiền thực thu/thực chi từ hoạt động kinh doanh (ngoại tệ, vàng bạc, chứng khoán)|Tiền thu các khoản nợ đã được xử lý xóa, bù đắp bằng nguồn dự phòng rủi ro|Tiền chi trả cho nhân viên và hoạt động quản lý công vụ|Tiền thuế TNDN thực nộp trong kỳ|Lưu chuyển tiền thuần từ hoạt động kinh doanh trước những thay đổi về tài sản và vốn lưu động|Những thay đổi về tài sản hoạt động|Những thay đổi về công nợ hoạt động
+(Tăng) các khoản tiền, vàng gửi và cho vay các TCTD khác|Giảm các khoản về kinh doanh, đầu tư chứng khoán|(Tăng)/giảm các công cụ tài chính phái sinh và các tài sản tài chính khác|(Tăng) các khoản cho vay khách hàng|Giảm nguồn dự phòng để xử lý rủi ro, xử lý, bù đắp tổn thất các khoản (tín dụng, chứng khoán, đầu tư dài hạn)|(Tăng) khác về tài sản hoạt động|Tăng/(Giảm) các khoản nợ Chính phủ và NHNN|(Giảm)/Tăng các khoản tiền gửi, tiền vay các TCTD|Tăng tiền gửi của khách hàng|Tăng phát hành giấy tờ có giá (ngoại trừ giấy tờ có giá phát hành được tính vào hoạt động tài chính)|(Giảm) vốn tài trợ, uỷ thác đầu tư, cho vay mà TCTD chịu rủi ro|(Giảm)/Tăng các công cụ tài chính phái sinh và các khoản nợ tài chính khác|(Giảm)/Tăng công nợ khác|Lưu chuyển tiền thuần từ hoạt động KD
+Lưu chuyển tiền từ hoạt động đầu tư|Mua sắm tài sản cố định|Tiền thu từ thanh lý, nhượng bán TSCĐ|Tiền chi từ thanh lý, nhượng bán TSCĐ|Tiền thu đầu tư, góp vốn vào các đơn vị khác|Tiền chi đầu tư, góp vốn vào các đơn vị khác|Tiền thu cổ tức và lợi nhuận được chia từ các khoản đầu tư, góp vốn dài hạn|Lưu chuyển tiền thuần từ hoạt động đầu tư|Lưu chuyển tiền từ hoạt động tài chính|Tăng vốn cổ phần từ góp vốn và/hoặc phát hành cổ phiếu|Cổ tức trả cho cổ đông, lợi nhuận đã chia|Tiền thu từ phát hành giấy tờ có giá dài hạn có đủ điều kiện tính vào vốn tự có và các khoản vốn vay dài hạn khác|Tiền chi thanh toán giấy tờ có giá dài hạn có đủ điều kiện tính vào vốn tự có và các khoản vốn vay dài hạn khác|Lưu chuyển tiền thuần từ hoạt động tài chính|Lưu chuyển tiền thuần trong kỳ|Tiền và các khoản tương đương tiền tại thời điểm đầu kỳ|Tiền và các khoản tương đương tiền tại thời điểm cuối kỳ
+TÀI SẢN NGẮN HẠN|TÀI SẢN DÀI HẠN|Tiền và các khoản tương đương tiền|Các khoản tương đương tiền|Đầu tư tài chính ngắn hạn|Các khoản phải thu ngắn hạn|Phải thu ngắn hạn của khách hàng|Trả trước cho người bán ngắn hạn|Phải thu ngắn hạn khác|Dự phòng phải thu ngắn hạn khó đòi|Hàng tồn kho|Dự phòng giảm giá hàng tồn kho|Tài sản ngắn hạn khác|Chi phí trả trước ngắn hạn|Thuế GTGT được khấu trừ|Các khoản phải thu dài hạn|Giá trị hao mòn lũy kế|Tài sản dở dang dài hạn|Chi phí xây dựng cơ bản dở dang|Đầu tư tài chính dài hạn|Tài sản dài hạn khác|Chi phí trả trước dài hạn|NỢ PHẢI TRẢ|Nợ ngắn hạn|Phải trả người bán ngắn hạn|Người mua trả tiền trước ngắn hạn|Thuế và các khoản phải nộp Nhà nước|Phải trả người lao động|Chi phí phải trả ngắn hạn|Phải trả ngắn hạn khác|Vay và nợ thuê tài chính ngắn hạn|Quỹ khen thưởng, phúc lợi|Nợ dài hạn|Vay và nợ thuê tài chính dài hạn|VỐN CHỦ SỞ HỮU|Vốn góp của chủ sở hữu|Quỹ đầu tư phát triển|Lợi nhuận sau thuế chưa phân phối|TỔNG CỘNG TÀI SẢN|TỔNG CỘNG NGUỒN VỐN
+Doanh thu bán hàng và cung cấp dịch vụ|Các khoản giảm trừ doanh thu|Doanh thu thuần về bán hàng và cung cấp dịch vụ|Giá vốn hàng bán|Lợi nhuận gộp về bán hàng và cung cấp dịch vụ|Doanh thu hoạt động tài chính|Chi phí tài chính|Trong đó: Chi phí lãi vay|Chi phí bán hàng|Chi phí quản lý doanh nghiệp|Lợi nhuận thuần từ hoạt động kinh doanh|Thu nhập khác|Chi phí khác|Lợi nhuận khác|Tổng lợi nhuận kế toán trước thuế|Lợi nhuận sau thuế thu nhập doanh nghiệp"""
+FIN_ITEMS = [t.strip() for t in re.split(r"[|\n]", FIN_ITEMS) if t.strip()]
+FIN_KNOWN = {v for t in FIN_ITEMS for v in (t, t.upper(), t.capitalize())}
+
+
+def fin_label(text):
+    """Sửa các lỗi OCR thường gặp rồi đối chiếu với tên chỉ tiêu trong mẫu biểu."""
+    text = re.sub(r"\s+", " ", text).strip(" _|'`‘’“”*~—–")
+    for pattern, good in FIN_WORDS:
+        text = pattern.sub(good, text)
+    text = text.strip()
+    key = re.sub(r"[^a-z0-9]", "", bare(text).lower())
+    if len(key) < 6:
+        return text
+    scored = []
+    for item, plain in _fin_keys():
+        if abs(len(plain) - len(key)) <= 0.2 * len(plain):
+            scored.append((difflib.SequenceMatcher(None, key, plain, autojunk=False).ratio(), item))
+    scored.sort(reverse=True)
+    if scored and scored[0][0] >= 0.86 and (len(scored) < 2 or scored[0][0] > scored[1][0] + 0.02 or scored[0][0] == 1):
+        good = scored[0][1]
+        return good.upper() if text.isupper() else good.capitalize() if good.isupper() else good
+    return text
+
+
+_FIN_KEYS = []
+
+
+def _fin_keys():
+    if not _FIN_KEYS:
+        _FIN_KEYS.extend((t, re.sub(r"[^a-z0-9]", "", bare(t).lower())) for t in FIN_ITEMS)
+    return _FIN_KEYS
+
+
+def _name_score(text):
+    key = re.sub(r"[^a-z0-9]", "", bare(text).lower())
+    return round(max((difflib.SequenceMatcher(None, key, plain, autojunk=False).ratio() for _, plain in _fin_keys()), default=0), 1)
+
+
+def split_marker(words):
+    """Tách số thứ tự (I, 1, a, -) ở đầu dòng khỏi tên chỉ tiêu."""
+    texts = [w["text"] for w in words]
+    if not texts:
+        return "", ""
+    first = texts[0].strip("_.,|:'‘’“”")
+    if len(texts) > 1 and re.fullmatch(r"[IVX]+[-–.]", texts[0]):
+        return texts[0], " ".join(texts[1:])
+    if len(texts) > 1 and (re.fullmatch(r"\d{1,2}|[a-eA-E]|[IVXLHTfWilv1|]{1,5}|[$&§]", first)):
+        gap = words[1]["px"][0] - words[0]["px"][2]
+        size = words[1]["px"][3] - words[1]["px"][1]
+        if gap > 0.15 * size or texts[0] != first:
+            return first, " ".join(texts[1:])
+    return "", " ".join(texts)
+
+
+def fill_markers(rows):
+    """Số thứ tự còn thiếu hoặc lệch nằm giữa hai số đúng: 1, ?, 3 -> 2; b, ?, d -> c; I, 1, III -> II."""
+    def fill(valid, index, name, skip):
+        known = [(i, index(r["stt"])) for i, r in enumerate(rows) if valid(r["stt"])]
+        for (i, a), (k, c) in zip(known, known[1:]):
+            if c < a + 2:
+                continue
+            free = [m for m in range(i + 1, k) if not skip(rows[m]["stt"]) and any(x for x in rows[m]["cells"] or [])]
+            if len(free) == c - a - 1:
+                for n, m in enumerate(free):
+                    rows[m]["stt"] = name(a + 1 + n)
+
+    letters = "abcdefgh"
+    roman = lambda t: t in ROMAN[1:]
+    letter = lambda t: len(t) == 1 and t in letters
+    digit = lambda t: bool(re.fullmatch(r"\d{1,2}", t))
+    for a, b in zip(rows, rows[1:]):  # hai số 1 liền nhau: số trước là đầu mục La Mã bị đọc sai
+        if a["stt"] == b["stt"] == "1" and a["cells"] and b["cells"]:
+            before = next((r["stt"] for r in rows[:rows.index(a)][::-1] if roman(r["stt"])), "")
+            a["stt"] = ROMAN[(ROMAN.index(before) if before else 0) + 1]
+    # số chen vào giữa dãy tăng dần (1, 2, 1, 3): bỏ khỏi dãy để xét lại
+    seq = [i for i, r in enumerate(rows) if digit(r["stt"])]
+    for a, b, c in zip(seq, seq[1:], seq[2:]):
+        if not all(digit(rows[i]["stt"]) for i in (a, b, c)):
+            continue
+        x, y, z = (int(rows[i]["stt"]) for i in (a, b, c))
+        if any(roman(rows[m]["stt"]) for m in range(a + 1, b)):
+            continue
+        if (z == x + 1 and y != x and y != z) or (z == x + 2 and y != x + 1):
+            before = next((rows[m]["stt"] for m in range(b - 1, -1, -1) if roman(rows[m]["stt"])), "")
+            rows[b]["stt"] = str(x + 1) if z == x + 2 else ROMAN[ROMAN.index(before) + 1] if y == 1 else rows[b]["stt"]
+    seq = [i for i, r in enumerate(rows) if letter(r["stt"])]
+    for a, b, c in zip(seq, seq[1:], seq[2:]):
+        x, y, z = (letters.index(rows[i]["stt"]) for i in (a, b, c))
+        if z == x + 2 and y != x + 1:
+            rows[b]["stt"] = letters[x + 1]
+    fill(letter, letters.index, lambda i: letters[i], lambda t: digit(t) or roman(t))
+    fill(digit, int, str, lambda t: letter(t) or roman(t))
+    fill(roman, ROMAN.index, lambda i: ROMAN[i], lambda t: digit(t) or letter(t))
+    romans = [i for i, r in enumerate(rows) if roman(r["stt"])]
+    for a, c in zip(romans, romans[1:]):
+        if ROMAN.index(rows[c]["stt"]) == ROMAN.index(rows[a]["stt"]) + 2:
+            ones = [m for m in range(a + 1, c) if rows[m]["stt"] == "1" and not any(rows[k]["stt"] == "2" for k in range(m + 1, c))]
+            if len(ones) == 1:
+                rows[ones[0]]["stt"] = ROMAN[ROMAN.index(rows[a]["stt"]) + 1]
+
+
+def clean_markers(rows):
+    """Số La Mã và số thứ tự bị đọc sai (HI, VIH, $): lấy theo thứ tự tăng dần."""
+    roman = number = 0
+    for r in rows:
+        t = r["stt"]
+        if len(t) > 1 and re.fullmatch(r"[Il1|]+|[VX]?[Il1|]+", t) and not (t.isdigit() and (number + 1 == int(t) or roman != 1 or t != "11")):
+            r["stt"] = t = re.sub(r"[l1|]", "I", t)
+        if not t:
+            if TOTAL_ROW.match(r["label"]):  # hết phần tài sản, sang phần nguồn vốn: đánh số lại
+                roman = number = 0
+            continue
+        if re.fullmatch(r"[IVX]+[-–.]", t):  # "II-", "III." đọc được trọn vẹn: tin luôn
+            r["stt"] = t = t[:-1]
+            if t in ROMAN:
+                roman = ROMAN.index(t)
+                continue
+        if re.fullmatch(r"\d{1,2}", t) and not (t == "1" and r.get("bold_roman")):
+            number = int(t)
+            continue
+        if re.fullmatch(r"[a-e]", t):
+            continue
+        if TOTAL_ROW.match(r["label"]):
+            roman = number = 0
+            continue
+        if t in ("A", "B", "C"):
+            roman = number = 0
+            continue
+        if t in ("T", "$", "&", "§", "l", "i", "|") and number:
+            r["stt"], number = str(number + 1), number + 1
+            continue
+        want = ROMAN[roman + 1] if roman + 1 < len(ROMAN) else ""
+        if t in ("I", "l") and roman >= 1 and want != "I":
+            r["stt"], number = "1", 1  # số 1 in đậm bị đọc thành I
+            continue
+        if t in ROMAN and (ROMAN.index(t) in (roman + 1, roman + 2) or ROMAN.index(t) == roman + 3 and len(t) > 1):
+            roman = ROMAN.index(t)
+        elif set(t) <= set("IVXLHTfWilv1|"):
+            roman += 1
+            r["stt"] = ROMAN[roman] if roman < len(ROMAN) else t
+
+
+def fin_note(t):
+    """Số thuyết minh kiểu "V.1", "VI.3" bị đọc thành v1, VL3, V1.2."""
+    t = re.sub(r"[ỊÌÍl|]", "I", t.strip(".,|_ ")).upper().replace(",", ".")
+    m = re.fullmatch(r"(V+|[IVX]+)([IL1]?)(\.?)([\dSIL]{1,2})", t)
+    if not m or not re.search(r"[\dS]$", t):
+        return "V.1" if t in ("V.I", "V.L") else t
+    head, one, dot, tail = m.groups()
+    if one == "1" and not dot:  # V12: không chắc V.12 hay VI.2
+        return t
+    head = re.sub(r"^VV+$", "V", head) + ("I" if one else "")
+    if head not in ROMAN:
+        return t
+    return head + "." + tail.replace("S", "5").replace("I", "1").replace("L", "1")
+
+
+def code_markers(rows):
+    """Có cột Mã số thì biết chắc cấp của từng chỉ tiêu bảng cân đối: x00 là A, B, C; xx0 là số La Mã."""
+    roman = number = 0
+    for r in rows:
+        code = r.get("code") or ""
+        if not re.fullmatch(r"[1-4]\d\d", code):
+            continue
+        if code.endswith("00"):
+            roman = 0
+        elif code.endswith("0") and r["stt"] and set(r["stt"]) <= set("IVXHTlivxm1|"):
+            roman += 1
+            r["stt"] = ROMAN[roman]
+            number = 0
+        elif re.fullmatch(r"\d{1,2}", r["stt"]):
+            number = int(r["stt"])
+        elif r["stt"] in ROMAN and code[-1] != "0":
+            number += 1
+            r["stt"] = str(number)
+
+
+def split_codes(b):
+    """Cột "Mã số" (100, 110, 01...) và "Thuyết minh" (V.01, 5) dính ở cuối nhãn, theo mẫu báo cáo của doanh nghiệp."""
+    h, rows = b["h"], [r for r in b["table"] if r.get("label")]
+    start = b["left"] + 0.35 * (b["text_end"] - b["left"])
+
+    def codes(r):
+        ws = r["label"]
+        return [k for k, w in enumerate(ws) if k and re.fullmatch(r"\d{2,3}[ab]?", w["text"].strip(".,|")) and w["px"][0] > start and w["px"][0] - ws[k - 1]["px"][2] > 0.7 * h]
+
+    mids = [(r["label"][k]["px"][0] + r["label"][k]["px"][2]) / 2 for r in rows for k in codes(r)]
+    group = max(_near_groups(mids, 0.8 * h), key=len, default=[])
+    if len(group) < max(4, 0.4 * sum(r["num"] for r in rows)):
+        return
+    for r in rows:
+        for k in codes(r):
+            w = r["label"][k]
+            if group[0] - 2 <= (w["px"][0] + w["px"][2]) / 2 <= group[-1] + 2:
+                r["code"] = w["text"].strip(".,|")
+                after = "".join(x["text"] for x in r["label"][k + 1:]).strip("|_ ")
+                if after and not r.get("note") and re.fullmatch(r"[\w.,()]{1,7}", after):
+                    r["note"] = fin_note(after)
+                r["label"] = r["label"][:k]
+                break
+
+
+def block_to_table(b, page_no):
+    """Khối số đã đọc -> {"page", "header", "rows": [{"stt","label","note","cells"}]}."""
+    split_codes(b)
+    rows, lines = [], []
+    nums = [r["y"] for r in b["table"] if r["num"]]
+    ys = [r["y"] for r in b["table"]]
+    usual = max(float(np.median(np.diff(ys))) if len(ys) > 2 else 2 * b["h"], float(np.percentile(np.diff(nums), 40)) if len(nums) > 3 else 0)
+    carry = ""
+    for r in b["table"]:
+        marker, label = split_marker(r.get("label") or [])
+        label = re.sub(r"^\W*(?:\w\s+){2,}(?=[a-zà-ỹđ]{2})", "", label)
+        if carry and not marker:
+            marker = carry
+        carry = ""
+        if sum(ch.isalpha() for ch in label) < 2 and not GOOD_DATE.search(marker + label) or all(len(t) == 1 for t in label.split()):
+            label = ""
+            if not r["num"]:
+                carry = marker
+                continue
+        cells = [c if c and c["text"] is not None else ({"text": None, "doubt": True, "alts": []} if c and r["num"] else None) for c in r["cells"]]
+        lines.append({"y": r["y"], "num": r["num"], "stt": marker, "label": label, "note": r.get("note", ""), "code": r.get("code", ""), "cells": cells if r["num"] else None})
+
+    def follows(t):  # dòng này là phần sau của nhãn phía trên
+        return bool(re.match(r"[\s_'-]*[a-zà-ỹđ(]", t)) and not re.match(r"\s*-\s", t) or (")" in t and "(" not in t.split(")")[0])
+
+    def broken(a, z):  # "... Ngân hàng" / "Trung ương ..."
+        return bool(re.search(r"(Ngân hàng|các|và|của|tại|cho|từ|với|theo|bằng)\s*$", a) and re.match(r"Trung ương|Nhà nước|[A-ZĐ]{3,}", z))
+
+    for k, r in enumerate(lines):
+        prev = rows[-1] if rows else None
+        gap = r["y"] - lines[k - 1]["y"] if k else 1e9
+        if r["num"]:
+            # số nằm giữa hai dòng nhãn, hoặc nhãn bắt đầu bằng chữ thường: dòng chữ ngay trên là phần đầu của nhãn
+            if prev and prev["cells"] is None and (fin_label(prev["label"]) not in FIN_KNOWN or fin_label(prev["label"] + " " + r["label"]) in FIN_KNOWN) and gap < 1.3 * usual and (follows(r["label"]) or broken(prev["label"], r["label"]) or gap < 0.8 * usual and (not r["label"] or gap < 0.62 * usual)):
+                prev.update(label=(prev["label"] + " " + r["label"]).strip(), note=r["note"] or prev["note"], code=r["code"] or prev["code"], cells=r["cells"], y=r["y"], stt=prev["stt"] or r["stt"])
+                continue
+        elif prev and (not r["stt"] or follows(r["label"])):
+            named = fin_label(r["label"]) in FIN_KNOWN and not follows(r["label"])
+            ahead = lines[k + 1] if k + 1 < len(lines) else None
+            theirs = ahead and ahead["num"] and ahead["y"] - r["y"] < 0.75 * gap and ahead["y"] - r["y"] < 0.8 * usual and not follows(r["label"])
+            whole = not follows(r["label"]) and fin_label(prev["label"]) in FIN_KNOWN and fin_label(prev["label"] + " " + r["label"]) not in FIN_KNOWN
+            if not named and not theirs and not whole and gap < 1.6 * usual and not re.match(r"\s*-\s", r["label"]) and (
+                    follows(r["label"]) or gap < 0.93 * usual and prev["cells"] is not None):
+                prev["label"] += " " + r["label"]
+                prev["y"], prev["stt"] = r["y"], prev["stt"] or r["stt"]
+                continue
+        rows.append(dict(r))
+    for r in rows:
+        r["raw"] = r["stt"]
+    clean_markers(rows)
+    fill_markers(rows)
+    noted = [r for r in rows if r["note"].isdigit()]
+    for x, y, z in zip(noted, noted[1:], noted[2:]):  # 14, "1", 16 -> 15
+        good = str(int(x["note"]) + 1)
+        if int(z["note"]) == int(good) + 1 and y["note"] != good and (good.startswith(y["note"]) or good.endswith(y["note"])):
+            y["note"] = good
+    if len(noted) == 1 and len(noted[0]["note"]) == 1:
+        noted[0]["note"] = ""
+    for r in rows:
+        dash = re.match(r"\s*[-–—]\s*(?=\w)", r["label"])
+        r["label"] = ("- " if dash else "") + fin_label(re.sub(r"^\s*[-–—]\s*", "", r["label"]))
+        if r["cells"] is None:
+            r["cells"] = [None] * len(b["cols"])
+    header = []
+    for j in range(len(b["cols"])):
+        parts = [s["text"].strip(" _|'`‘’“”.:;") for s in b["heads"] if j in s["cols"]]
+        header.append(fin_header(" ".join(p for p in parts if p)))
+    return {"page": page_no, "header": header, "rows": rows, "has_note": any(r["note"] for r in rows), "top": b["rows"][0], "bottom": b["rows"][-1], "h": b["h"],
+            "head_top": min([s["px"][1] for s in b["heads"]], default=b["rows"][0] - b["h"])}
+
+
+def fin_text(v):
+    return f"({-v:,})".replace(",", ".") if v < 0 else f"{v:,}".replace(",", ".")
+
+
+def _one_digit_off(text, need, limit=2):
+    """Hai số chỉ khác nhau đúng một chữ số (thừa, thiếu hoặc sai một chữ số)."""
+    a, b = re.sub(r"\D", "", text), str(abs(need))
+    ops = [o for o in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if o[0] != "equal"]
+    if a == b:
+        return True  # chỉ sai dấu ngoặc âm
+    size = max(ops[0][2] - ops[0][1], ops[0][4] - ops[0][3])
+    return len(ops) == 1 and (size == 1 and min(len(a), len(b)) >= 5 or limit >= size == 2 and len(a) == len(b) >= 7)
+
+
+def fin_header(text):
+    """Sửa tiêu đề cột: ngày tháng, các cụm thường gặp."""
+    for pattern, good in FIN_WORDS + FIN_HEAD_WORDS:
+        text = pattern.sub(good, text)
+    m = re.search(r"(\d\d/\d\d/)(20\d\d)(\D+)(\d\d/\d\d/)(20\d\d)", text)
+    if m and int(m.group(2)) > int(m.group(5)):  # "từ 01/07/2036 đến 30/09/2026"
+        text = text[:m.start(2)] + m.group(5) + text[m.end(2):]
+    return re.sub(r"\s+", " ", text).strip()
+
+
+FIN_HEAD_WORDS = [(re.compile(p), r) for p, r in (
+    (r"đến điểm báo cáo", "đến thời điểm báo cáo"), (r"(\d{4})\s*[-–]?\s*(?:đ[éêếe][anu]?|dén|den)\s*(?=\d\d/)", r"\1 đến "),
+    (r"\b[TƯtư][uưừ]\s+(?=\d\d/)", "Từ "))]
+
+
+def _sum_fix(cells):
+    """cells[0] phải bằng tổng các ô còn lại. Trả về "ok", "empty", None (lệch) hoặc (ô, chữ đúng) nếu chỉ cần sửa đúng một ô."""
+    vals = [fin_value(c["text"]) if c and c["text"] else (0 if c is None else None) for c in cells]
+    if cells[0] is None or all(v == 0 for v in vals) or any(c and c["text"] and ("," in c["text"] or "%" in c["text"]) for c in cells):
+        return "empty"
+    if None not in vals and vals[0] == sum(vals[1:]):
+        return "ok"
+    missing = [n for n, v in enumerate(vals) if v is None]
+    sure, maybe = [], []
+    for n, c in enumerate(cells):
+        if c is None or (missing and missing != [n]):
+            continue
+        others = [v for m, v in enumerate(vals) if m != n]
+        need = sum(others) if n == 0 else others[0] - sum(others[1:])
+        if need and any(abs(fin_value(alt) or 0) == abs(need) for alt in c["alts"]):
+            sure.append((c, fin_text(need)))
+        elif missing and need == 0:
+            sure.append((c, "-"))
+        elif c["text"] and c["doubt"] and need and _one_digit_off(c["text"], need):
+            maybe.append((c, fin_text(need)))
+    if len(sure) == 1:
+        return sure[0]
+    return maybe[0] if not sure and len(maybe) == 1 else None
+
+
+def check_fin_sums(table):
+    """Tự tìm các phép cộng trong báo cáo (tổng = các dòng liền trên hoặc liền dưới, nhiều tầng; cột cuối = tổng các cột trước)
+    và dùng chúng để kiểm tra từng ô. Phép nào lệch mà thay đúng một ô bằng lượt đọc khác thì khớp: sửa ô đó."""
+    rows = [r for r in table["rows"] if any(r["cells"])]
+    n_cols = max((len(r["cells"]) for r in rows), default=0)
+    stats = {"matched": 0, "off": 0, "fixed": 0}
+    table["sums"] = stats
+    for r in table["rows"]:
+        r["total"] = False
+    if len(rows) < 2:
+        return []
+
+    def number(c):
+        return fin_value(c["text"]) if c and c["text"] else (0 if c is None else None)
+
+    failed = []
+
+    def change(cell, text):
+        cell.setdefault("was", cell["text"])
+        cell["text"] = text
+
+    def settle(cells):
+        got = _sum_fix(cells)
+        if got == "empty":
+            return
+        if got is None:
+            failed.append(cells)
+            return
+        if got != "ok":
+            change(*got)
+        stats["matched"] += 1
+        for c in cells:
+            if c:
+                c["ok"] = True
+
+    def cross():
+        """Các phép còn lệch: ô chung của hai phép (ngang và dọc) cùng đòi một giá trị, hoặc chỉ một ô chưa được phép nào
+        xác nhận mà sai đúng một chữ số."""
+        wants = {}
+        for cells in failed:
+            vals = [number(c) for c in cells]
+            for n, c in enumerate(cells):
+                if c is None or c.get("ok") or None in vals[:n] + vals[n + 1:]:
+                    continue
+                need = sum(vals[1:]) if n == 0 else vals[0] - sum(v for m, v in enumerate(vals[1:], start=1) if m != n)
+                wants.setdefault(id(c), (c, []))[1].append((need, cells))
+        both = [(c, needs) for c, needs in wants.values() if len(needs) >= 2 and len({n for n, _ in needs}) == 1 and needs[0][0]
+                and (c["doubt"] or c["text"] is None or _one_digit_off(c["text"], needs[0][0], 1))]
+        for c, needs in both:  # hai ô cùng giải thích được một phép lệch thì chưa kết luận
+            mine = {id(cells) for _, cells in needs}
+            if not any(o is not c and mine & {id(cells) for _, cells in others} for o, others in both):
+                change(c, fin_text(needs[0][0]))
+                return True
+        for cells in failed:
+            options = [(c, need) for c, needs in wants.values() for need, own in needs
+                       if own is cells and need and c["text"] and _one_digit_off(c["text"], need, 1)]
+            if len(options) == 1:
+                change(options[0][0], fin_text(options[0][1]))
+                return True
+        return False
+
+    if n_cols >= 3:  # cột cuối là tổng các cột trước
+        for first in range(0, n_cols - 2):
+            lines = [[r["cells"][-1]] + r["cells"][first:-1] for r in rows if r["cells"][-1]]
+            tested = [l for l in lines if sum(bool(c and c["text"] not in (None, "-")) for c in l[1:]) >= 2]
+            if len(tested) >= 2 and sum(_sum_fix(l) == "ok" for l in tested) >= max(2, 0.5 * len(tested)):
+                for l in lines:
+                    settle(l)
+                break
+
+    grid = [[number(c) for c in r["cells"]] for r in rows]
+    done, relations, seq = set(), [], list(range(len(rows)))
+
+    def runs(i, limit):  # các dòng liền dưới / liền trên, dòng con đã gộp vào tổng của nó thì không tính nữa
+        yield [k for k in seq if k > i][:limit]
+        yield [k for k in seq if k < i][::-1][:limit]
+
+    def find(only=None, avoid=()):
+        best = None
+        for i in range(len(rows)):
+            if i in avoid or (only is not None and i not in only):
+                continue
+            for way, run in enumerate(runs(i, 40)):
+                if (i, way) in done:
+                    continue
+                total, live, mine = [0] * n_cols, [0] * n_cols, None
+                for n, k in enumerate(run, start=1):
+                    for j in range(n_cols):
+                        v = grid[k][j]
+                        total[j] = None if v is None or total[j] is None else total[j] + v
+                        live[j] += v not in (0, None)
+                    if n < 2:
+                        continue
+                    good = sum(total[j] is not None and grid[i][j] == total[j] and abs(total[j]) >= 1000 and live[j] >= 2 for j in range(n_cols))
+                    same = sum(total[j] is not None and grid[i][j] == total[j] for j in range(n_cols))
+                    if good and (mine is None or same > mine[2]):
+                        mine = (i, run[:n], same, way)
+                if mine and (best is None or (len(mine[1]), -mine[2]) < (len(best[1]), -best[2])):
+                    best = mine
+        return best
+
+    def near():  # mọi cột đều chỉ lệch một ô đọc chưa chắc
+        for i in range(len(rows)):
+            for way, run in enumerate(runs(i, 12)):
+                if (i, way) in done:
+                    continue
+                for n in range(2, len(run) + 1):
+                    got = [_sum_fix([rows[i]["cells"][j]] + [rows[m]["cells"][j] for m in run[:n]]) for j in range(n_cols)]
+                    if None not in got and sum(g != "empty" for g in got) >= 2:
+                        return i, run[:n], 0, way
+        return None
+
+    while True:
+        best, waiting = find(), []
+        while best:  # dòng con mà chính nó cũng là một tổng thì xét nó trước khi gộp
+            waiting.append(best[0])
+            deeper = find(best[1], waiting)
+            if not deeper or best[0] in deeper[1]:
+                break
+            best = deeper
+        best = best or near()
+        if not best:
+            break
+        i, kids, _, way = best
+        relations.append(best)
+        done.add((i, way))
+        seq = [k for k in seq if k not in kids]
+        for j in range(n_cols):
+            settle([rows[i]["cells"][j]] + [rows[k]["cells"][j] for k in kids])
+        for k in [i] + kids:
+            grid[k] = [number(c) for c in rows[k]["cells"]]
+    while failed and cross():
+        again, failed = failed, []
+        for cells in again:
+            settle(cells)
+    stats["off"] = sum(any(c and not c.get("ok") for c in cells) for cells in failed)
+    for cells in failed:
+        for c in cells:
+            if c and not c.get("ok"):
+                c["off"] = True
+    for r in rows:
+        for c in r["cells"]:
+            if c and c.get("ok"):
+                c["doubt"] = False
+            stats["fixed"] += bool(c and c.get("was"))
+    for j in range(n_cols):  # cột toàn số tiền lớn mà có ô chỉ một hai chữ số: gần như chắc chắn đọc sót
+        size = lambda c: sum(ch.isdigit() for ch in c["text"])
+        cells = [r["cells"][j] for r in rows if r["cells"][j] and r["cells"][j]["text"] not in (None, "-") and "%" not in r["cells"][j]["text"]]
+        if len(cells) >= 4 and float(np.median([size(c) for c in cells])) >= 8:
+            for c in cells:
+                c["doubt"] = c["doubt"] or not c.get("ok") and size(c) <= 3
+    for i, kids, _, _ in relations:
+        if i > max(kids):
+            rows[i]["total"] = True
+            if not rows[i]["label"]:
+                rows[i]["label"] = "Tổng cộng"
+    return relations
+
+
+def upright_page(gray):
+    """Trang scan bị đặt nằm ngang (chữ chạy dọc): trả về góc cần xoay thêm theo chiều kim đồng hồ (90/270), hoặc 0."""
+    small = np.asarray(Image.fromarray(gray).resize((gray.shape[1] // 3, gray.shape[0] // 3), Image.BOX))
+    dark = small < 150
+    if dark.mean() < 0.002:
+        return 0
+    boxes = [c for c in components(dark) if 4 <= max(c[2] - c[0], c[3] - c[1]) <= 40 and c[4] >= 8]
+    if len(boxes) < 150:
+        return 0
+    mids = np.array([((c[0] + c[2]) / 2, (c[1] + c[3]) / 2) for c in boxes])
+
+    def lined(v, size):  # chữ xếp thành dòng: tâm chữ dồn vào các vạch đều nhau
+        hist = np.histogram(v, bins=max(10, size // 3))[0].astype(float)
+        return float((hist ** 2).mean() / max(hist.mean() ** 2, 1e-6))
+
+    across, down = lined(mids[:, 1], small.shape[0]), lined(mids[:, 0], small.shape[1])
+    if down < 1.25 * across:
+        return 0
+
+    def score(turned):
+        words = _start_cell_reads([(turned, 0, 0)], [(1.0, 0, "")])()[0][0]
+        return sum(w["conf"] * len(w["text"]) for w in words if w["conf"] > 60 and len(w["text"]) >= 3)
+
+    img = Image.fromarray(gray).resize((gray.shape[1] // 2, gray.shape[0] // 2), Image.LANCZOS)
+    h = img.height
+    img = img.crop((0, h // 4, img.width, 3 * h // 4))
+    points = {0: score(np.asarray(img)), 90: score(np.asarray(img.rotate(-90, expand=True))), 270: score(np.asarray(img.rotate(90, expand=True)))}
+    best = max(points, key=points.get)
+    return best if best and points[best] > 1.5 * points[0] else 0
+
+
+def single_page_pdf(pdf_bytes, page_no, turn):
+    src = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    out = pymupdf.open()
+    out.insert_pdf(src, from_page=page_no - 1, to_page=page_no - 1)
+    out[0].set_rotation((out[0].rotation + turn) % 360)
+    data = out.tobytes()
+    src.close()
+    return data
+
+
+def page_fin_tables(clean, words, found, sx, sy, page_no, given=False):
+    """Bảng số không kẻ ô trên trang. Trả về (bảng, chữ của trang đã thay bằng số đọc kỹ)."""
+    tables_px = [(t.bbox[0] / sx, t.bbox[1] / sy, t.bbox[2] / sx, t.bbox[3] / sy) for t in found]
+    items = [{**w, "px": (w["x0"] / sx, w["top"] / sy, w["x1"] / sx, w["bottom"] / sy), "src": w} for w in words]
+    blocks = read_number_blocks(clean, items, tables_px, given)
+    tables = []
+    for b in blocks:
+        table = block_to_table(b, page_no)
+        check_fin_sums(table)
+        table["box"] = (b["left"] * sx, table["head_top"] * sy, b["cols"][-1][1] * sx, table["bottom"] * sy)
+        tables.append(table)
+        if given:
+            continue
+        h, lo = b["h"], b["cols"][0][0] - 0.8 * b["h"]
+        fresh = []
+        for r in b["table"]:
+            for c, col in zip(r["cells"], b["cols"]):
+                if c and c.get("text") and c.get("px"):
+                    x0, y0, x1, y1 = c["px"]
+                    fresh.append({"text": c["text"], "x0": x0 * sx, "x1": x1 * sx, "top": y0 * sy, "bottom": y1 * sy, "doubt": bool(c["doubt"] or c.get("off"))})
+        rows = [r["y"] for r in b["table"] if r["num"]]
+        keep = []
+        for w in items:
+            x0, y0, x1, y1 = w["px"]
+            inside = x0 >= lo and x1 <= b["cols"][-1][1] + 2 * h and any(abs((y0 + y1) / 2 - y) < 0.55 * h for y in rows)
+            if not inside or not any(_overlap((x0, y0, x1, y1), (f["x0"] / sx, f["top"] / sy, f["x1"] / sx, f["bottom"] / sy)) > 0.3 for f in fresh):
+                keep.append(w)
+        items = keep + [{**f, "px": (f["x0"] / sx, f["top"] / sy, f["x1"] / sx, f["bottom"] / sy)} for f in fresh]
+    return tables, [{k: v for k, v in w.items() if k not in ("px", "src")} for w in items] if tables and not given else words
+
+
+def read_ruled_numbers(clean, table, raw, sx, sy):
+    """Bảng có kẻ ô trên trang scan: đọc kỹ lại từng ô số. Trả về {(dòng, cột): {"text", "doubt", "alts"}}."""
+    width = max((len(r) for r in raw), default=0)
+    text = lambda i, j: re.sub(r"\s", "", raw[i][j] or "") if j < len(raw[i]) else ""
+    number = lambda t: sum(ch.isdigit() for ch in t) >= 4 and not re.search(r"[^\W\d_]", t) and "/" not in t
+    cols = [j for j in range(width) if sum(number(text(i, j)) for i in range(len(raw))) >= max(2, 0.3 * len(raw))]
+    white = np.where(clean > 190, 255, clean).astype(np.uint8)
+    keys, whites, raws, out = [], [], [], {}
+    for i, row in enumerate(table.rows):
+        for j, c in enumerate(row.cells):
+            if c is None or j not in cols or re.search(r"[^\W\d_]{2}|/", text(i, j)):
+                continue
+            x0, y0, x1, y1 = int(c[0] / sx) + 5, int(c[1] / sy) + 4, int(c[2] / sx) - 5, int(c[3] / sy) - 4
+            crop = white[max(0, y0):y1, max(0, x0):x1]
+            if min(crop.shape, default=0) < 12 or (crop < 150).mean() < 0.001:
+                continue
+            if is_dash_cell(crop):
+                out[(i, j)] = {"text": "-", "doubt": False, "alts": []}
+                continue
+            keys.append((i, j))
+            whites.append((crop, x0, y0))
+            raws.append((clean[max(0, y0):y1, max(0, x0):x1], x0, y0))
+    if keys:
+        eng = "eng" if has_english() else "vie"
+        first = _start_cell_reads(whites, [(1.0, 0, FIN_WHITELIST), (0.75, 0, FIN_WHITELIST), (0.5, 0, FIN_WHITELIST), (1.0, 1.5, FIN_WHITELIST)], eng)
+        second = _start_cell_reads(raws, [(1.0, 0, ""), (0.75, 0, "")], eng)
+        for key, a, b in zip(keys, first(), second()):
+            own = [{"text": raw[key[0]][key[1]] or "", "conf": 90, "px": (0, 0, 0, 0)}]
+            out[key] = vote_number(list(a) + list(b) + [own])
+    return out
+
+
+FIN_PAGE = re.compile(r"can doi ke toan|tinh hinh tai chinh|ket qua (hoat dong )?kinh doanh|ket qua hoat dong|luu chuyen tien te|bao cao tai chinh")
+
+
+def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=True, clean_scan=False, turned=0, fin=False):
+    fin_tables = []
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         page = pdf.pages[page_no - 1]
         kind, photo = page_kind(page), False
@@ -1695,6 +3105,9 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
             dpi = OCR_DPI if kind == KIND_SCAN else 200
             rgb_pil = render_rgb(pdf_bytes, page_no - 1, dpi)
             pil = rgb_pil.convert("L")
+            turn = upright_page(np.asarray(pil)) if kind == KIND_SCAN and PYMUPDF and not turned else 0
+            if turn:
+                return analyze_page(single_page_pdf(pdf_bytes, page_no, turn), 1, use_text_strategy, use_ocr, drop_stamps, clean_scan, page_no, fin)
             tinted = whiten_tinted_paper(rgb_pil) if kind == KIND_SCAN else None
             if tinted:
                 pil, rgb_pil = tinted
@@ -1774,16 +3187,23 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                     x0, y0, x1, y1 = w["px"]
                     nw = {"text": w["text"], "x0": x0 * sx, "x1": x1 * sx, "top": y0 * sy, "bottom": y1 * sy,
                           "doubt": w.get("doubt", False)}
+                    if w.get("alts"):
+                        nw["alts"] = w["alts"]
                     if any(o["text"] == nw["text"] and _overlap((nw["x0"], nw["top"], nw["x1"], nw["bottom"]),
                                                               (o["x0"], o["top"], o["x1"], o["bottom"])) > 0.5 for o in words):
                         continue  # chữ trùng
                     words.append(nw)
                 height_factor = 1.12
+            if kind == KIND_SCAN:
+                words = drop_scanner_mark(words, page.width, page.height)
+                fix_set_phrases(words)
             if tinted:  # khung hoa văn quanh mép giấy bị đọc thành chữ rời rạc nằm ngoài vùng chữ thật
                 solid = [w for w in words if sum(ch.isalnum() for ch in w["text"]) >= 3]
                 if solid:
                     lo, hi = min(w["x0"] for w in solid) - 5, max(w["x1"] for w in solid) + 5
                     words = [w for w in words if len(w["text"]) > 2 or lo <= (w["x0"] + w["x1"]) / 2 <= hi]
+            if kind == KIND_SCAN:
+                fin_tables, words = page_fin_tables(clean, words, found, sx, sy, turned or page_no)
             if drop_stamps and has_color:
                 words = drop_colored_words(words, np.array(rgb_pil), sx, sy)
             estimate_styles(words, clean < 140, sx, sy, height_factor, photo)
@@ -1804,7 +3224,18 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
 
         frames = [t for t in found if is_frame_table(t)]
         found = [t for t in found if not any(t is f for f in frames)]
+        if kind != KIND_SCAN:
+            fin_tables, _ = page_fin_tables(None, words, found, 72 / 300, 72 / 300, page_no, given=True)
         raw_tables = [table_from_words(t, words) if kind != KIND_VECTOR else t.extract() for t in found]
+
+        if kind == KIND_SCAN:  # chữ trong bảng scan: cỡ to lạc loài do đo nhầm nét -> cỡ chung của bảng
+            for t in found:
+                inside = [w for c in t.cells if c for w in words_inside(words, c)]
+                if len(inside) >= 12:
+                    usual = float(np.median([w["size"] for w in inside]))
+                    for w in inside:
+                        if w["size"] > 1.25 * usual:
+                            w["size"] = usual
 
         # Bảng dùng cho kiểu bố cục
         tables = []
@@ -1823,6 +3254,9 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                 in_table.update(id(w) for w in words_inside(words, c))
         free_words = [w for w in words if id(w) not in in_table]
         return {
+            "fin_reads": [read_ruled_numbers(clean, t, raw, sx, sy) for t, raw in zip(found, raw_tables)]
+            if kind == KIND_SCAN and found and (fin or FIN_PAGE.search(_fin_plain(" ".join(w["text"] for w in words)))) else None,
+            "fin_tables": fin_tables, "table_boxes": [tuple(t.bbox) for t in found], "turned": bool(turned),
             "kind": kind, "photo": photo, "words": words, "edges": edges, "tables": tables, "raw_tables": raw_tables,
             "lines": group_lines(free_words), "width": page.width, "height": page.height,
         }
@@ -2114,6 +3548,114 @@ def number_styles(pages, number_style):
     for p in pages:
         free += [text_of(seg) for l in p["lines"] for seg in l["segments"][1:]]
     return result, column_style(free, number_style)
+
+
+TOTAL_ROW = re.compile(r"^(tổng|tống|cộng|total)\b", re.I)
+
+
+def check_totals(page_results, number_style):
+    """Cộng từng cột số rồi so với dòng Tổng/Cộng của chính tài liệu. Khớp tuyệt đối: bỏ dấu nghi ngờ trên cả cột.
+    Lệch mà có đúng một ô nghi ngờ, thay bằng lượt đọc khác của ô đó thì khớp: sửa ô đó và vẫn tô vàng.
+    Trả về [{"column", "sum", "total", "rows", "fixed"}]."""
+    if number_style == NUM_TEXT:
+        return []
+    # join_pages chép lại các chữ khi dời cột, nên giữ đường về chữ gốc
+    pages = []
+    for _, p in page_results:
+        for w in p["words"]:
+            w["src"] = w
+        pages.append({**p, "lines": pair_side_by_side(p["lines"])})
+    try:
+        pages = join_pages(pages)
+        styles, free_style = number_styles(pages, number_style)
+        chains = []
+        for pi, p in enumerate(pages):
+            for k, t in enumerate(sorted(p["tables"], key=lambda t: t["bbox"][1])):
+                if k == 0 and p.get("joined") and chains:
+                    chains[-1].append((pi, t))
+                else:
+                    chains.append([(pi, t)])
+        reports = []
+        for chain in chains:
+            rows = []  # mỗi hàng: [(mép trái, các chữ, kiểu số)]
+            for pi, t in chain:
+                by_top = {}
+                for c in t["cells"]:
+                    by_top.setdefault(round(c[1]), []).append((c[0], words_inside(pages[pi]["words"], c), styles.get((pi, c), number_style)))
+                rows += [sorted(by_top[y], key=lambda c: c[0]) for y in sorted(by_top)]
+            pi, t = chain[-1]
+            under = [l for l in pages[pi]["lines"] if 0 <= l["top"] - t["bbox"][3] + 3 <= 40]
+            if under and TOTAL_ROW.match(text_of(under[0]["segments"][0])):  # dòng Tổng không kẻ khung ngay dưới bảng
+                edges = sorted({c[0] for c in t["cells"]})
+                rows.append([(max((x for x in edges if x <= sum(seg_box(s)) / 2), default=edges[0]), s, free_style)
+                             for s in under[0]["segments"]])
+            label = [next((text_of(ws) for _, ws, _ in r if ws), "") for r in rows]
+            marks = [i for i, l in enumerate(label) if TOTAL_ROW.match(l)]
+            if len(marks) != 1 or len(rows) < 4:
+                continue
+            at = marks[0]
+            body = rows[1:at] if at > len(rows) / 2 else rows[at + 1:]
+            for x, words, style in rows[at]:
+                total = parse_number(text_of(words), style)[0]
+                if total is None:
+                    continue
+                items = []
+                for r in body:
+                    cell = next((c for c in r if abs(c[0] - x) <= 4), None)
+                    value = parse_number(text_of(cell[1]), cell[2])[0] if cell and cell[1] else None
+                    if value is not None:
+                        items.append((value, cell))
+                if len(items) < 2:
+                    continue
+                got = round(sum(v for v, _ in items), 6)
+                header = next((text_of(c[1]) for c in rows[0] if abs(c[0] - x) <= 4), "") if at else ""
+                fixed = None
+                if got != total:
+                    options = []
+                    for v, cell in items:
+                        if len(cell[1]) == 1 and cell[1][0].get("alts"):
+                            for alt in cell[1][0]["alts"]:
+                                new = parse_number(alt, cell[2])[0]
+                                if new is not None and abs(got - v + new - total) < 1e-6:
+                                    options.append((cell[1][0], alt))
+                    if len(options) == 1:
+                        w, alt = options[0]
+                        fixed = (w["text"], alt)
+                        for one in (w, w["src"]):
+                            one["text"], one["doubt"] = alt, True
+                        got = total
+                elif not any(ambiguous_number(text_of(c[1]), c[2]) for _, c in items):
+                    for w in [w for _, c in items for w in c[1]] + list(words):
+                        w["doubt"] = w["src"]["doubt"] = False
+                if 0.5 * abs(total) <= abs(got) <= 2 * abs(total):  # cột trung bình (năng suất...) thì tổng không phải phép cộng
+                    reports.append({"column": header, "sum": got, "total": total, "rows": len(items), "fixed": fixed,
+                                    "rounding": 0 < abs(got - total) <= len(items) * 0.5 * 10 ** -max(len(f"{v:.6f}".rstrip("0").split(".")[1]) for v, _ in items) * 0.5})
+        return reports
+    finally:
+        for _, p in page_results:
+            for w in p["words"]:
+                w.pop("src", None)
+
+
+def vn_number(v):
+    text = f"{v:,.6f}".rstrip("0").rstrip(".")
+    return text.translate(str.maketrans(",.", ".,"))
+
+
+def show_totals(checks):
+    """Báo kết quả đối chiếu với dòng Tổng trong tài liệu."""
+    for c in checks:
+        name = f"Cột **{c['column']}**" if c["column"] else "Một cột số"
+        if c["fixed"]:
+            st.warning(f"{name}: đã sửa {c['fixed'][0]} thành {c['fixed'][1]} để khớp dòng Tổng {vn_number(c['total'])}. Hãy dò lại ô này.")
+        elif c["sum"] == c["total"]:
+            st.info(f"✅ {name}: cộng {c['rows']} dòng được {vn_number(c['sum'])}, khớp dòng Tổng.")
+        elif c["rounding"]:
+            st.info(f"{name}: cộng {c['rows']} dòng được {vn_number(c['sum'])}, dòng Tổng ghi {vn_number(c['total'])} "
+                    f"(lệch {vn_number(abs(c['sum'] - c['total']))}, có thể do bản gốc làm tròn).")
+        else:
+            st.warning(f"⚠️ {name}: cộng {c['rows']} dòng được {vn_number(c['sum'])}, nhưng dòng Tổng ghi {vn_number(c['total'])} "
+                       f"(lệch {vn_number(abs(c['sum'] - c['total']))}). Có thể một số bị đọc sai, hãy dò lại cột này.")
 
 
 def mark_ambiguous(cell, fill):
@@ -2488,6 +4030,515 @@ def style_sheet(ws, df):
         ws.column_dimensions[get_column_letter(i)].width = min(max(longest + 2, 8), 60)
 
 
+# ---- Xuất báo cáo tài chính ra Excel: mỗi báo cáo một sheet
+FIN_NOTES = "Thuyết minh"
+FIN_SECTIONS = [  # (tên sheet, mẫu nhận tiêu đề đã bỏ dấu)
+    ("Ngoài bảng", re.compile(r"ngoai bang (can doi|bao cao|tinh hinh)|chi tieu ngoai")),
+    ("Kết quả hoạt động", re.compile(r"ket qua (hoat|kinh|sxkd)|bao cao thu nhap")),
+    ("Lưu chuyển tiền tệ", re.compile(r"luu chuyen tien")),
+    ("Biến động vốn", re.compile(r"(bao cao|tinh hinh) (thay doi|bien dong) von")),
+    ("Cân đối kế toán", re.compile(r"can doi ke toan")),
+    ("Tình hình tài chính", re.compile(r"(bao cao|bang) tinh hinh tai chinh")),
+    (FIN_NOTES, re.compile(r"thuyet minh (bao cao|chon loc)|ban thuyet minh"))]
+
+
+def _fin_plain(text):
+    return re.sub(r"[^a-z0-9/ ]", "", re.sub(r"\s+", " ", bare(text).lower())).strip()
+
+
+def _line_text(l):
+    return " ".join(w["text"] for s in l["segments"] for w in s)
+
+
+def page_header_lines(pages):
+    """Các dòng đầu trang lặp lại ở nhiều trang (tên công ty, địa chỉ): trả về tập id dòng cần bỏ."""
+    tops = [(i, l, _fin_plain(_line_text(l))) for i, (_, d) in enumerate(pages) for l in d["lines"] if l["top"] < 0.12 * d["height"]]
+    drop = set()
+    for i, l, t in tops:
+        if len(t) < 5:
+            continue
+        same = {k for k, _, o in tops if k != i and abs(len(o) - len(t)) < 0.35 * max(len(t), 12) and difflib.SequenceMatcher(None, t, o).ratio() > 0.72}
+        if len(same) >= max(2, 0.3 * len(pages)):
+            drop.add(id(l))
+    return drop
+
+
+def page_section(d, skip):
+    """Tên báo cáo ghi ở đầu trang (dòng chữ in hoa), None nếu trang không có tiêu đề."""
+    for l in sorted(d["lines"], key=lambda l: l["top"]):
+        text = _line_text(l)
+        letters = [c for c in text if c.isalpha()]
+        if id(l) in skip or l["top"] > 0.42 * d["height"] or len(letters) < 8 or len(text) > 120:
+            continue
+        if sum(c.isupper() for c in letters) < 0.8 * len(letters):
+            continue
+        plain = _fin_plain(text)
+        for name, pattern in FIN_SECTIONS:
+            if pattern.search(plain):
+                return name
+    return None
+
+
+def _as_date(t):
+    n = re.sub(r"\D", "", t)
+    d = f"{n[:2]}/{n[2:4]}/{n[4:]}" if len(n) == 8 and n[4:6] == "20" else ""
+    return d if GOOD_DATE.fullmatch(d) else ""
+
+
+def raw_to_fin(raw, page_no, box, reads=None):
+    """Bảng có kẻ ô (đã tách ô) -> cùng dạng với bảng số không kẻ ô. None nếu không phải bảng số liệu.
+    reads: {(dòng, cột): kết quả đọc kỹ từng ô số} với trang scan."""
+    reads = reads or {}
+    raw = [list(r) for r in raw]
+    for (i, j), c in reads.items():
+        if i < len(raw) and j < len(raw[i]) and c["text"]:
+            raw[i][j] = c["text"]
+    order = [i for i, r in enumerate(raw) if r and any(clean_cell(c) for c in r)]
+    for r in raw[:order[1] + 1 if len(order) > 1 else 0]:  # hàng tiêu đề: 31.122.025 thực ra là 31/12/2025
+        found = [_as_date(clean_cell(c)) for c in r]
+        if any(found) and not any(BIG_NUMBER.match(clean_cell(c).replace(" ", "")) for c, d in zip(r, found) if not d):
+            r[:] = [d or c for c, d in zip(r, found)]
+    rows = [[clean_cell(c) for c in r] for r in raw if r and any(clean_cell(c) for c in r)]
+    if len(rows) < 2:
+        return None
+    width = max(len(r) for r in rows)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+
+    def as_number(t):
+        value, weight = fin_number(t) if t and not re.fullmatch(r"20[0-4]\d", t.strip()) else (None, 0)
+        return value if weight >= 0.5 else None
+
+    big = [[bool(BIG_NUMBER.match(r[j].replace(" ", "")) and not re.fullmatch(r"20[0-4]\d", r[j].strip())) for r in rows] for j in range(width)]
+    values = [j for j in range(width) if sum(big[j]) >= 2 and sum(big[j]) + sum(as_number(r[j]) == "-" for r in rows) >= 0.35 * sum(bool(r[j]) for r in rows)]
+    texts = [j for j in range(width) if j not in values]
+    if not values or not texts:
+        return None
+    values = [j for j in range(width) if j >= values[0] and (j in values or any(as_number(r[j]) for r in rows))]
+    texts = [j for j in range(values[0])]
+    if not texts:
+        return None
+    label = max(texts, key=lambda j: sum(sum(c.isalpha() for c in r[j]) for r in rows))
+    first = next(i for i, r in enumerate(rows) if any(big[j][i] for j in values))
+    while first and sum(as_number(rows[first - 1][j]) is not None for j in values) >= 1 and rows[first - 1][label] and not DATE_LIKE.search(" ".join(rows[first - 1])):
+        first -= 1
+    head = rows[:first]
+    out = []
+    for i, r in zip(order[first:], rows[first:]):
+        cells = []
+        for j in values:
+            v = as_number(r[j])
+            unsure = v is None
+            if unsure and sum(ch.isdigit() for ch in r[j]) >= 4:
+                v = fin_number(r[j])[0]
+            read = reads.get((i, j), {})
+            cells.append({"text": v, "doubt": bool(unsure or read.get("doubt")), "alts": read.get("alts", []), "raw": r[j]} if r[j] else None)
+        stt = " ".join(r[j] for j in texts if j < label and r[j])
+        out.append({"stt": stt, "raw": stt, "label": fin_label(r[label]) if reads else r[label], "note": "", "extra": [r[j] for j in texts if j > label],
+                    "cells": cells, "total": bool(TOTAL_ROW.match(r[label]))})
+    table = {"page": page_no, "header": [fin_header(" ".join(dict.fromkeys(h[j] for h in head if h[j]))) for j in values], "rows": out, "has_note": False,
+             "extra_head": [" ".join(dict.fromkeys(h[j] for h in head if h[j])) for j in texts if j > label], "box": tuple(box)}
+    for k in range(len(table["extra_head"]) - 1, -1, -1):  # cột phụ là Mã số hay Thuyết minh
+        own, name = [r["extra"][k].strip(" .,|") for r in out if r["extra"][k].strip(" .,|")], _fin_plain(table["extra_head"][k])
+        field = "code" if len(own) >= 3 and sum(bool(re.fullmatch(r"\d{2,3}[ab]?", v)) for v in own) >= 0.8 * len(own) and (name.startswith("ma") or not name) else \
+            "note" if re.match(r"(tm|thuyet minh|ghi chu so)$", name) else ""
+        if field:
+            for r in out:
+                v = r["extra"].pop(k)
+                r[field] = v.strip(" .,|") if field == "code" else fin_note(v) if v else ""
+            table["extra_head"].pop(k)
+            table["has_note"] |= field == "note"
+    check_fin_sums(table)
+    return table
+
+
+def _join_fin(tables):
+    """Nối các phần của một báo cáo trải trên nhiều trang (cùng số cột)."""
+    out = []
+    for t in tables:
+        last = out[-1] if out else None
+        if last and len(last["header"]) == len(t["header"]) and len(last.get("extra_head", [])) == len(t.get("extra_head", [])):
+            last["rows"] += [{**r, "page": t["page"]} for r in t["rows"]]
+            last["header"] = [a if len(GOOD_DATE.findall(a)) >= len(GOOD_DATE.findall(b)) and a else b for a, b in zip(last["header"], t["header"])]
+            last["has_note"] |= t["has_note"]
+        else:
+            out.append({**t, "rows": [{**r, "page": t["page"]} for r in t["rows"]]})
+    for t in out:
+        if all("raw" in r for r in t["rows"]):
+            for r in t["rows"]:
+                r["stt"] = r["raw"]
+            clean_markers(t["rows"])
+            fill_markers(t["rows"])
+        code_markers(t["rows"])
+        check_fin_sums(t)
+        # tổng tài sản = tổng nguồn vốn
+        a = next((r for r in t["rows"] if re.match(r"tong (cong )?tai san( co)?$", _fin_plain(r["label"]))), None)
+        b = next((r for r in t["rows"] if re.match(r"tong (cong )?(no phai tra va|nguon) von", _fin_plain(r["label"]))), None)
+        for x, y in zip(a["cells"], b["cells"]) if a and b else []:
+            if x and y and x["text"] == y["text"]:
+                x["doubt"] = y["doubt"] = False
+                t["sums"]["matched"] += 1
+    return out
+
+
+# Tiêu đề cột theo mẫu của Ngân hàng Nhà nước cho bảng rủi ro lãi suất, thanh khoản
+FIN_HEADS = [["Quá hạn", "Không chịu lãi", "Đến 1 tháng", "Từ 1 đến 3 tháng", "Từ 3 đến 6 tháng", "Từ 6 đến 12 tháng", "Từ 1 đến 5 năm", "Trên 5 năm", "Tổng"],
+             ["Quá hạn trên 3 tháng", "Quá hạn đến 3 tháng", "Đến 1 tháng", "Từ 1 đến 3 tháng", "Từ 3 đến 12 tháng", "Từ 1 đến 5 năm", "Trên 5 năm", "Tổng"]]
+
+
+HEAD_NAMES = ["Vốn điều lệ", "Thặng dư vốn cổ phần", "Vốn khác", "Chênh lệch tỷ giá hối đoái", "Quỹ đầu tư phát triển", "Quỹ dự phòng tài chính",
+              "Quỹ dự trữ bổ sung VĐL", "Quỹ khác thuộc VCSH", "Lợi nhuận sau thuế chưa phân phối", "Lợi ích cổ đông không kiểm soát", "Tổng cộng", "Số đầu kỳ", "Số cuối kỳ",
+              "Số đầu năm", "Số cuối năm", "Tăng trong kỳ", "Giảm trong kỳ", "Giá gốc", "Dự phòng", "Giá trị ghi sổ", "Giá trị hợp lý", "Nguyên giá", "EUR được quy đổi",
+              "USD được quy đổi", "Các loại ngoại tệ khác đã được quy đổi"]
+
+
+def _known_head(text):
+    if re.fullmatch(r"T[ẳắẵăỏõồốỗ]ng\W*", text):
+        return "Tổng"
+    if re.fullmatch(r"V[ấẩẫâốồổ]n l[ệẹê]", text):
+        return "Vốn điều lệ"
+    key = re.sub(r"[^a-z0-9]", "", _fin_plain(text))
+    if len(key) < 6 or re.search(r"\d{3}", key):
+        return text
+    best, score = text, 0.76
+    for name in HEAD_NAMES:
+        plain = re.sub(r"[^a-z0-9]", "", _fin_plain(name))
+        near = difflib.SequenceMatcher(None, key, plain, autojunk=False).ratio()
+        if len(key) >= 0.6 * len(plain) and len(key) >= 9 and plain.startswith(key):
+            near = max(near, 0.9)  # tiêu đề bị cắt đuôi
+        if near > score:
+            best, score = name, near
+    return best
+
+
+def _fix_headers(tables):
+    """Ngày ở tiêu đề cột bị đọc sai một hai chữ số: lấy theo ngày hay gặp trong cùng báo cáo; tiêu đề đọc thiếu: lấy theo bảng cùng dạng."""
+    usual = Counter(d for t in tables for h in t["header"] for d in GOOD_DATE.findall(h))
+    common = [d for d, n in usual.items() if n >= 3]
+    date = re.compile(r"\d\d/\d\d/\d{4}")
+
+    def right(m):
+        d = m.group()
+        if usual[d] >= 2 and GOOD_DATE.fullmatch(d):
+            return d
+        near = [c for c in common if sum(x != y for x, y in zip(c, d)) <= 2]
+        return near[0] if len(near) == 1 else d
+
+    for t in tables:
+        for want in FIN_HEADS:
+            if len(want) == len(t["header"]):
+                close = [difflib.SequenceMatcher(None, _fin_plain(a), _fin_plain(b)).ratio() > 0.6 for a, b in zip(t["header"], want)]
+                if sum(close) >= (0.35 if close[-1] else 0.5) * len(want) and sum("thang" in _fin_plain(h) for h in t["header"]) >= 2:
+                    t["header"] = list(want)
+        t["header"] = [_known_head(h) for h in t["header"]]
+        t["header"] = [re.sub(r"^\W+(?=\d\d/)", "", date.sub(right, h)) for h in t["header"]]
+    full = Counter(tuple(t["header"]) for t in tables if t["header"] and all(len(date.findall(h)) == 2 for h in t["header"]))
+    for t in tables:
+        for want, n in full.most_common():
+            mine = t["header"]
+            if n >= 2 and len(want) == len(mine) and tuple(mine) != want and all(
+                    len(h) <= len(w) + 2 and (len(re.sub(r"\W", "", h)) <= 3 or date.findall(h)[-1:] == date.findall(w)[-1:]) for h, w in zip(mine, want)) and any(
+                    len(date.findall(h)) == 2 for h in mine):
+                t["header"] = list(want)
+                break
+
+
+def fin_document(page_results):
+    """Gom cả file thành: [(tên báo cáo, đơn vị, [bảng])], bảng thuyết minh kèm tiêu đề, và phần chữ."""
+    skip = page_header_lines(page_results)
+    section, unit, sections, notes, prose = None, "", {}, [], []
+    for p, d in page_results:
+        tables = [dict(t) for t in d.get("fin_tables", [])]
+        for k, (raw, box) in enumerate(zip(d["raw_tables"], d.get("table_boxes", []))):
+            t = raw_to_fin(raw, p, box, d["fin_reads"][k] if d.get("fin_reads") else None)
+            if t:
+                tables.append(t)
+            else:
+                rows = [[clean_cell(c) for c in r] for r in raw if r and any(clean_cell(c) for c in r)]
+                if rows:
+                    tables.append({"page": p, "grid": rows, "box": tuple(box), "header": [], "rows": []})
+        tables.sort(key=lambda t: t["box"][1])
+        section = page_section(d, skip) or section
+        lines = [l for l in sorted(d["lines"], key=lambda l: l["top"]) if id(l) not in skip and not PAGE_NUMBER.match(_line_text(l).strip())]
+        for l in lines:
+            m = re.search(r"[đĐ][ơo]n v[ịi][^:]{0,12}:\s*(.{2,40})", _line_text(l))
+            if m and not unit:
+                unit = re.sub(r"[Tt]ri[ệêe]u", "triệu", re.sub(r"\s+", " ", m.group(1))).strip(" .")
+                unit = re.sub(r"(triệu|nghìn|ngàn|tỷ)\s*\S{0,2}N[DĐ]$", r"\1 VND", unit)
+        free, last = [], 0
+        for t in tables:
+            x0, y0, x1, y1 = t["box"]
+            above = [l for l in lines if last <= l["top"] and l["bottom"] <= y0 + 4]
+            titles = []
+            for l in reversed(above[-5:]):
+                text = _line_text(l).strip()
+                if re.search(r"[đĐ][ơo]n v[ịi]", text) and len(text) < 60 or sum(c.isalpha() for c in text) < 4:
+                    continue
+                head = re.match(r"\W*(\d{1,2}(\.\d+)*|[IVX]+|[a-z])\s*[.)]\s*\S|[-–]\s*\S", text)
+                upper = text.upper() == text
+                if len(text) > 130 or not (head or upper or text.startswith("(") or text.endswith(":") or not titles and len(text) < 70):
+                    break
+                titles.insert(0, l)
+                if head and not text.startswith(("-", "–")):
+                    break
+            t["title"] = [_line_text(l).strip(" _|") for l in titles]
+            used = {id(l) for l in titles}
+            free += [l for l in above if id(l) not in used]
+            last = max(last, y1)
+        free += [l for l in lines if l["top"] >= last - 2] if tables else lines
+        prose += [(p, l, d["width"]) for l in free]
+        number_tables = [t for t in tables if t.get("rows")]
+        if section and section != FIN_NOTES and number_tables:
+            sections.setdefault(section, []).extend(number_tables)
+        else:
+            notes += tables
+    _fix_headers([t for ts in sections.values() for t in ts] + [t for t in notes if t["header"]])
+    order = ["Tình hình tài chính", "Cân đối kế toán", "Ngoài bảng", "Kết quả hoạt động", "Lưu chuyển tiền tệ", "Biến động vốn"]
+    main = [(name, _join_fin(sections[name])) for name in order if name in sections]
+    return {"unit": unit, "main": main, "notes": notes, "prose": _paragraphs(prose)}
+
+
+def _paragraphs(items):
+    out = []
+    right = {}
+    for p, l, _ in items:
+        right[p] = max(right.get(p, 0), max(w["x1"] for s in l["segments"] for w in s))
+    prev = None
+    for p, l, _ in items:
+        text = _line_text(l).strip()
+        if sum(c.isalnum() for c in text) < 2:
+            continue
+        starts = re.match(r"\W*(\d{1,2}(\.\d+)*|[IVX]+|[a-zđ]{1,2})\s*[.)]\s|[-–•+*]\s", text)
+        end = max(w["x1"] for s in l["segments"] for w in s)
+        if prev and prev[0] == p and not starts and prev[1] > right[p] - 45 and l["top"] - prev[2] < 24:
+            out[-1][1] += " " + text
+        else:
+            out.append([p, text])
+        prev = (p, end, l["top"])
+    return out
+
+
+def is_fin_report(page_results, named):
+    """Có phải báo cáo tài chính không: thấy bảng số của ít nhất hai báo cáo chính (tên file có chữ BCTC thì một là đủ)."""
+    if not any(d.get("fin_tables") or d["raw_tables"] for _, d in page_results):
+        return False
+    main = fin_document(page_results)["main"]
+    return len(main) >= (1 if named else 2)
+
+
+def build_fin_excel(page_results, number_style, one_sheet=True, prose=True):
+    """one_sheet: mọi báo cáo, thuyết minh và phần chữ nối tiếp trong một sheet; ngược lại mỗi báo cáo một sheet.
+    Trả về (file Excel, thống kê). Ô chưa chắc tô vàng, ô đã sửa theo phép cộng tô xanh và có ghi chú."""
+    doc = fin_document(page_results)
+    if not doc["main"] and not doc["notes"]:
+        return None, None
+    wb = Workbook()
+    wb.remove(wb.active)
+    thin = Side(style="thin", color="BFBFBF")
+    border = Border(top=thin, bottom=thin, left=thin, right=thin)
+    head_fill, yellow, blue = (PatternFill("solid", start_color=c) for c in ("1F4E78", "FFF2CC", "DDEBF7"))
+    stats = {"matched": 0, "off": 0, "fixed": 0, "tables": 0, "doubts": [], "sheets": [], "review": []}
+    review = stats["review"]
+    if not prose:
+        doc["prose"] = []
+    every = [t for _, ts in doc["main"] for t in ts] + doc["notes"]
+
+    def put_number(cell, c, label, page, sheet):
+        text = c["text"]
+        if text is None:
+            cell.value = sanitize_excel_text(c.get("raw", "")) or None
+        elif number_style == NUM_TEXT:
+            cell.value = text
+        elif text.endswith("%"):
+            cell.value, cell.number_format = float(text[:-1].replace(",", ".")) / 100, "0.00%"
+        elif "," in text:
+            cell.value, cell.number_format = float(text.replace(",", ".")), "#,##0.00"
+        else:
+            cell.value, cell.number_format = fin_value(text), '#,##0;(#,##0);"-"'
+        cell.alignment = Alignment(horizontal="right", vertical="center")
+        if c.get("raw") and text is None:
+            return
+        if c["doubt"] or c.get("off"):
+            cell.fill = yellow
+            why = "Không đọc được số ở ô này, hãy xem lại bản gốc." if text is None else \
+                "Phép cộng có ô này chưa khớp, hãy dò lại với bản gốc." if c.get("off") else "Số này đọc chưa chắc chắn, hãy dò lại với bản gốc."
+            cell.comment = Comment(why, "PDF")
+            stats["doubts"].append(text or "(trống)")
+            review.append((sheet, cell.coordinate, page, label, text or "", why))
+        elif c.get("was"):
+            cell.fill = blue
+            why = f"Ảnh đọc ra {c['was']}, đã sửa thành {text} để khớp phép cộng trong báo cáo."
+            cell.comment = Comment(why, "PDF")
+            review.append((sheet, cell.coordinate, page, label, text, why))
+
+    any_code = any(r.get("code") for t in every for r in t["rows"])
+    any_note = any(t.get("has_note") and any(r["note"] for r in t["rows"]) for t in every)
+
+    def put_table(ws, row, t, lead, same=False):
+        """lead: số cột trước cột STT (cột Trang). same: chừa cột Mã số, Thuyết minh ở mọi bảng để các cột số thẳng nhau."""
+        name, page = ws.title, t["page"]
+        if t.get("grid"):
+            for r in t["grid"]:
+                for j, v in enumerate(r):
+                    j += (any_code + any_note) * (same and j > 1)  # tránh cột Mã số, Thuyết minh quá hẹp
+                    cell = ws.cell(row, lead + 1 + j, sanitize_excel_text(v) or None)
+                    cell.border, cell.alignment = border, Alignment(wrap_text=True, vertical="top")
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
+                row += 1
+            return row
+        extra = t.get("extra_head", [])
+        coded = any_code if same else any(r.get("code") for r in t["rows"])
+        noted = any_note if same else t["has_note"] and any(r["note"] for r in t["rows"])
+        head = ["STT", "Chỉ tiêu"] + ["Mã số"] * coded + ["Thuyết minh"] * noted + [e or "Ghi chú" for e in extra] + t["header"]
+        n_text = len(head) - len(t["header"])
+        for j, h in enumerate(head):
+            cell = ws.cell(row, lead + 1 + j, h or "(tiêu đề không đọc được)")
+            cell.font, cell.fill, cell.border = Font(bold=True, color="FFFFFF"), head_fill, border
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            if not h:
+                cell.fill, cell.font = yellow, Font(italic=True)
+        row += 1
+        for r in t["rows"]:
+            texts = [r["stt"], r["label"]] + [r.get("code", "")] * coded + [r["note"]] * noted + list(r.get("extra", []))
+            strong = r["total"] or bool(re.fullmatch(r"[IVX]+|[A-C]", r["stt"])) or bool(TOTAL_ROW.match(r["label"])) or not any(r["cells"])
+            for j, v in enumerate(texts):
+                v = int(v) if v.isdigit() and len(v) < 4 and j != 1 else sanitize_excel_text(v)
+                cell = ws.cell(row, lead + 1 + j, v if v != "" else None)
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+                if coded and j == 2 and isinstance(v, int):
+                    cell.number_format = "00"
+                sub = r["label"].startswith("- ") or re.fullmatch(r"[a-h]", r["stt"])
+                cell.alignment = Alignment(wrap_text=True, vertical="center", horizontal="left" if j == 1 else "center", indent=1 if j == 1 and sub else 0)
+            for j, c in enumerate(r["cells"]):
+                if c:
+                    put_number(ws.cell(row, lead + 1 + n_text + j), c, r["label"], r.get("page", page), name)
+            for j in range(len(head)):
+                ws.cell(row, lead + 1 + j).border = border
+                if strong:
+                    ws.cell(row, lead + 1 + j).font = Font(bold=True)
+            row += 1
+        for k in ("matched", "off"):
+            stats[k] += t["sums"][k]
+        stats["fixed"] += sum(bool(c and c.get("was")) for r in t["rows"] for c in r["cells"])
+        stats["tables"] += 1
+        for j in range(n_text, len(head)):
+            letter = get_column_letter(lead + 1 + j)
+            ws.column_dimensions[letter].width = max(ws.column_dimensions[letter].width if letter in ws.column_dimensions else 0, 18)
+        return row
+
+    unit = f"Đơn vị: {doc['unit']}" if doc["unit"] else ""
+
+    def put_titles(ws, row, t):
+        for title in t.get("title") or ["(tiếp theo)"]:
+            ws.cell(row, 1, t["page"]).alignment = Alignment(horizontal="center")
+            cell = ws.cell(row, 2, sanitize_excel_text(title))
+            cell.data_type, cell.font = "s", Font(bold=True, color="1F4E78")
+            row += 1
+        return row
+
+    if one_sheet:
+        ws = wb.create_sheet(FIN_SHEET)
+        ws["A1"], ws["A1"].font = "BÁO CÁO TÀI CHÍNH", Font(bold=True, size=14)
+        ws["A2"], ws["A2"].font = unit or None, Font(italic=True)
+        row, big = 5, Font(bold=True, size=13)
+
+        def put_pages(first, last, t):  # cột Trang: để lọc và dò lại với PDF
+            for i in range(first, last):
+                r = t["rows"][i - first - 1] if t["rows"] and i > first else {}
+                ws.cell(i, 1, r.get("page", t["page"])).alignment = Alignment(horizontal="center", vertical="center")
+
+        for name, tables in doc["main"]:
+            ws.cell(row, 2, name.upper()).font = big
+            row += 1
+            for t in tables:
+                end = put_table(ws, row, t, 1, True)
+                put_pages(row, end, t)
+                row = end + 1
+        if doc["notes"]:
+            ws.cell(row, 2, "CÁC BẢNG SỐ LIỆU THUYẾT MINH").font = big
+            row += 1
+        for t in doc["notes"]:
+            row = put_titles(ws, row, t)
+            end = put_table(ws, row, t, 1, True)
+            put_pages(row, end, t)
+            row = end + 1
+        if doc["prose"]:
+            ws.cell(row, 2, "PHẦN CHỮ").font = big
+            row += 1
+        for p, text in doc["prose"]:
+            for part in textwrap.wrap(sanitize_excel_text(text), 150) or [""]:
+                ws.cell(row, 1, p).alignment = Alignment(horizontal="center")
+                ws.cell(row, 2, part).data_type = "s"
+                row += 1
+        ws.cell(4, 1, "Trang").font = Font(bold=True)
+        check = [r for r in review if "đã sửa" not in r[5]]
+        if check:
+            ws["A3"] = f"{len(check)} ô tô vàng cần dò lại với bản gốc: " + ", ".join(f"{r[1]} (trang {r[2]})" for r in check[:40]) + ("..." if len(check) > 40 else "")
+            ws["A3"].font = Font(bold=True, color="C00000")
+        for letter, width in zip("ABC", (7, 7, 58)):
+            ws.column_dimensions[letter].width = width
+        for k in range(any_code + any_note):
+            ws.column_dimensions[get_column_letter(4 + k)].width = 12
+        ws.freeze_panes = "D5"
+        stats["sheets"].append(FIN_SHEET)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue(), stats
+
+    for name, tables in doc["main"]:
+        ws = wb.create_sheet(name)
+        ws["A1"], ws["A1"].font = name.upper(), Font(bold=True, size=14)
+        ws["A2"], ws["A2"].font = unit or None, Font(italic=True)
+        row = 4
+        for i, t in enumerate(tables):
+            row = put_table(ws, row, t, 0) + 1
+        ws.column_dimensions["A"].width, ws.column_dimensions["B"].width = 7, 62
+        if len(tables) == 1:
+            ws.freeze_panes = "C5"
+        stats["sheets"].append(name)
+    if doc["notes"]:
+        ws = wb.create_sheet(FIN_NOTES)
+        ws["A1"], ws["A1"].font = "CÁC BẢNG SỐ LIỆU THUYẾT MINH", Font(bold=True, size=14)
+        ws["A2"], ws["A2"].font = unit or None, Font(italic=True)
+        row = 4
+        for t in doc["notes"]:
+            row = put_table(ws, put_titles(ws, row, t), t, 1) + 1
+        ws.cell(3, 1, "Trang").font = Font(bold=True)
+        ws.column_dimensions["A"].width, ws.column_dimensions["B"].width, ws.column_dimensions["C"].width = 7, 7, 58
+        ws.freeze_panes = "A4"
+        stats["sheets"].append(FIN_NOTES)
+    if doc["prose"]:
+        ws = wb.create_sheet("Phần chữ")
+        for j, h in enumerate(("Trang", "Nội dung"), start=1):
+            cell = ws.cell(1, j, h)
+            cell.font, cell.fill = Font(bold=True, color="FFFFFF"), head_fill
+        for i, (p, text) in enumerate(doc["prose"], start=2):
+            ws.cell(i, 1, p).alignment = Alignment(horizontal="center", vertical="top")
+            cell = ws.cell(i, 2, sanitize_excel_text(text))
+            cell.data_type, cell.alignment = "s", Alignment(wrap_text=True, vertical="top")
+        ws.column_dimensions["A"].width, ws.column_dimensions["B"].width = 7, 130
+        ws.freeze_panes = "A2"
+    if review:
+        ws = wb.create_sheet("Cần dò lại")
+        for j, h in enumerate(("Sheet", "Ô", "Trang PDF", "Chỉ tiêu", "Số trong Excel", "Lý do"), start=1):
+            cell = ws.cell(1, j, h)
+            cell.font, cell.fill = Font(bold=True, color="FFFFFF"), head_fill
+        for i, item in enumerate(sorted(review, key=lambda x: "đã sửa" in x[5]), start=2):
+            for j, v in enumerate(item, start=1):
+                cell = ws.cell(i, j, v)
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+            ws.cell(i, 2).hyperlink = f"#'{item[0]}'!{item[1]}"
+            ws.cell(i, 2).font = Font(color="0563C1", underline="single")
+        for letter, width in zip("ABCDEF", (22, 8, 10, 60, 18, 75)):
+            ws.column_dimensions[letter].width = width
+        ws.freeze_panes = "A2"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue(), stats
+
+
 def build_table_excel(tables, layout, number_style):
     def convert(df):
         unsure = set()
@@ -2548,7 +4599,7 @@ def build_table_excel(tables, layout, number_style):
 # ============================================================================
 # Chạy nhiều trang song song + nhớ kết quả từng trang
 # ============================================================================
-@st.cache_data(show_spinner=False, max_entries=3)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=900)
 def normalize_pdf_like_chrome(file_hash, _pdf_bytes, mode):
     """Chuẩn hóa PDF giống Chrome -> In -> Lưu PDF:
 - NORM_CHROME: ép phẳng form/ghi chú/chữ ký, chuẩn hóa khung giấy & góc xoay về 0°, dọn sạch cấu trúc PDF.
@@ -2581,7 +4632,7 @@ def normalize_pdf_like_chrome(file_hash, _pdf_bytes, mode):
         src.close()
 
 
-@st.cache_data(show_spinner=False, max_entries=5)
+@st.cache_data(show_spinner=False, max_entries=5, ttl=1800)
 def inspect_pdf(file_hash, _pdf_bytes):
     """Đọc thông tin file 1 lần (không đọc lại mỗi lần bấm nút)."""
     with pdfplumber.open(io.BytesIO(_pdf_bytes)) as pdf:
@@ -2592,14 +4643,22 @@ def inspect_pdf(file_hash, _pdf_bytes):
     return kinds
 
 
-def process_pages(pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_stamps, clean_scan, on_progress=None):
+def analyze_page_queued(*args):
+    with PAGE_SLOTS:  # xếp hàng theo từng trang, nên file dài của người này không chặn hẳn người khác
+        try:
+            return analyze_page(*args)
+        finally:
+            free_memory()
+
+
+def process_pages(pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_stamps, clean_scan, on_progress=None, fin=False):
     cache = st.session_state.setdefault("page_cache", {})
     if cache.get("_file") != file_hash:
         cache.clear()
         cache["_file"] = file_hash
     results, todo = {}, []
     for p in pages:
-        key = (p, use_text_strategy, use_ocr, drop_stamps, clean_scan)
+        key = (p, use_text_strategy, use_ocr, drop_stamps, clean_scan, fin)
         if key in cache:
             results[p] = cache[key]
         else:
@@ -2608,15 +4667,18 @@ def process_pages(pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_
     if on_progress:
         on_progress(done, len(pages))
     if todo:
-        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-            futures = {ex.submit(analyze_page, pdf_bytes, p, use_text_strategy, use_ocr, drop_stamps, clean_scan): p for p in todo}
+        ex = ThreadPoolExecutor(max_workers=WORKERS)
+        try:
+            futures = {ex.submit(analyze_page_queued, pdf_bytes, p, use_text_strategy, use_ocr, drop_stamps, clean_scan, 0, fin): p for p in todo}
             for fut in as_completed(futures):
                 p = futures[fut]
                 results[p] = fut.result()
-                cache[(p, use_text_strategy, use_ocr, drop_stamps, clean_scan)] = results[p]
+                cache[(p, use_text_strategy, use_ocr, drop_stamps, clean_scan, fin)] = results[p]
                 done += 1
                 if on_progress:
                     on_progress(done, len(pages))
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)  # người dùng đóng trang giữa chừng: bỏ các trang chưa làm
     return [(p, results[p]) for p in pages]
 
 
@@ -3803,10 +5865,16 @@ def file_to_pdf_bytes(data, filename):
     return pdf
 
 
-def merge_pdfs(items):
+def merge_pdfs(items, drops=None):
+    """Ghép các PDF theo thứ tự. drops[i] = các số trang (từ 1) cần bỏ ở file thứ i."""
     out = pymupdf.open()
-    for data in items:
+    for i, data in enumerate(items):
         src = _doc(data)
+        drop = drops[i] if drops else ()
+        if drop:
+            if len(set(drop)) >= len(src):
+                raise ValueError("Không thể xoá hết tất cả các trang của một file.")
+            src.delete_pages(sorted({p - 1 for p in drop}))
         out.insert_pdf(src)
         src.close()
     return _bytes(out)
@@ -3977,7 +6045,7 @@ ENGINE_AI = "✨ AI (Gemini — cho PDF scan mờ / nghiêng)"
 
 
 def ui_excel():
-    uploaded = st.file_uploader("Tải lên file PDF", type=["pdf"], key="excel_up")
+    uploaded = st.file_uploader("Tải lên file PDF", type=["pdf"], key="excel_up", **UPLOAD_LIMIT)
 
     if not uploaded:
         st.session_state.pop("result", None)
@@ -4153,8 +6221,12 @@ def ui_excel():
         st.warning(f"Máy chưa cài OCR ({OCR_MSG}) — nên chuyển sang **✨ AI (Gemini)** để đọc {n_scan} trang ảnh scan.")
 
     c1, c2 = st.columns(2)
-    mode_short = c1.radio("Kiểu chuyển đổi", ["Giữ bố cục", "Chỉ lấy bảng"], horizontal=True, key="basic_mode")
-    mode = MODE_LAYOUT if mode_short == "Giữ bố cục" else MODE_TABLE
+    looks_fin = bool(re.search(r"bctc|bao ?cao ?tai ?chinh|financial ?(statement|report)", re.sub(r"[\W_]+", " ", bare(uploaded.name).lower())))
+    if st.session_state.get("basic_mode") == MODE_FIN:
+        st.session_state["basic_mode"] = "Giữ bố cục"
+    mode_short = c1.radio("Kiểu chuyển đổi", ["Giữ bố cục", "Chỉ lấy bảng"], horizontal=True, key="basic_mode",
+                          help="File báo cáo tài chính được tự nhận ra: tất cả nằm trong một sheet, số được đối chiếu bằng các phép cộng.")
+    mode = {"Giữ bố cục": MODE_LAYOUT}.get(mode_short, MODE_TABLE)
     number_style = c2.selectbox("Định dạng số", [NUM_VN, NUM_EN, NUM_TEXT], key="basic_num_style")
 
     norm_options = [NORM_CHROME, NORM_RASTER, NORM_OFF] if PYMUPDF else [NORM_OFF]
@@ -4181,7 +6253,7 @@ def ui_excel():
             drop_stamps = st.checkbox("Bỏ chữ rác trên con dấu, chữ ký", value=True, key="basic_drop_stamps")
             use_text_strategy = st.checkbox("Bảng không có đường kẻ ô", value=False, key="basic_text_strat")
         with a2:
-            one_sheet_per_page = st.checkbox("Mỗi trang PDF một sheet (kiểu bố cục)", value=True, key="basic_one_sheet")
+            one_sheet_per_page = st.checkbox("Mỗi trang PDF một sheet (kiểu bố cục)", value=False, key="basic_one_sheet")
             layout = st.radio("Cách xuất bảng", ["Gộp tất cả vào một sheet", "Mỗi bảng một sheet"], horizontal=True, key="basic_layout")
             first_row_header = st.checkbox("Dòng đầu tiên là tiêu đề cột", value=True, key="basic_hdr")
             merge_pages = st.checkbox("Nối bảng bị ngắt sang trang sau", value=True, key="basic_merge")
@@ -4207,18 +6279,28 @@ def ui_excel():
         try:
             if norm_mode != NORM_OFF:
                 progress.progress(0.0, text="Đang chuẩn hóa file PDF...")
-                pdf_bytes = normalize_pdf_like_chrome(raw_hash, raw_bytes, norm_mode)
+                with HEAVY_LOCK:
+                    pdf_bytes = normalize_pdf_like_chrome(raw_hash, raw_bytes, norm_mode)
+                free_memory()
                 file_hash = hashlib.md5(pdf_bytes).hexdigest()
             else:
                 pdf_bytes, file_hash = raw_bytes, raw_hash
 
             page_results = process_pages(
-                pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_stamps, bool(clean_scan and use_ocr), on_progress
+                pdf_bytes, file_hash, pages, use_text_strategy, use_ocr, drop_stamps, bool(clean_scan and use_ocr), on_progress, looks_fin
             )
             progress.progress(1.0, text="Đang tạo file Excel...")
             base = uploaded.name.rsplit(".", 1)[0]
             has_content = any(d["words"] for _, d in page_results)
-            if mode == MODE_LAYOUT:
+            # báo cáo tài chính: tự nhận ra, trừ khi người dùng muốn mỗi trang PDF một sheet
+            if not (mode == MODE_LAYOUT and one_sheet_per_page) and is_fin_report(page_results, looks_fin):
+                only_tables, mode = mode == MODE_TABLE, MODE_FIN
+            checks = check_totals(page_results, number_style) if mode != MODE_FIN else []
+            if mode == MODE_FIN:
+                split = only_tables and layout != "Gộp tất cả vào một sheet"
+                excel, stats = build_fin_excel(page_results, number_style, not split, not only_tables)
+                result, checks = {"mode": mode, "excel": excel, "stats": stats}, []
+            elif mode == MODE_LAYOUT:
                 excel = build_layout_excel(page_results, number_style, one_sheet_per_page) if has_content else None
                 result = {"mode": mode, "excel": excel, "n_tables": sum(len(d["tables"]) for _, d in page_results),
                           "pages": len(pages)}
@@ -4229,8 +6311,8 @@ def ui_excel():
                 result = {"mode": mode, "excel": excel, "tables": labeled}
             progress.progress(1.0, text="Xong!")
             n_ocr = sum(1 for _, d in page_results if d["kind"] != KIND_VECTOR)
-            result.update(engine=ENGINE_BASIC, name=uploaded.name, file=base + ".xlsx", scanned=n_ocr,
-                          doubts=[w["text"] for _, d in page_results for w in d["words"] if w.get("doubt")])
+            result.update(checks=checks, engine=ENGINE_BASIC, name=uploaded.name, file=base + ".xlsx", scanned=n_ocr,
+                          doubts=[w["text"] for _, d in page_results for w in d["words"] if w.get("doubt")] if mode != MODE_FIN else [])
             st.session_state["result"] = result
         except Exception as e:
             st.error(f"Lỗi khi xuất Excel ({type(e).__name__}): {e}")
@@ -4243,11 +6325,25 @@ def ui_excel():
                 "Không lấy được nội dung. Hãy thử bật **✨ AI (Gemini)** hoặc mở **⚙️ Tuỳ chọn nâng cao → Bảng không có đường kẻ ô**."
             )
         else:
-            if result["mode"] == MODE_LAYOUT:
+            if result["mode"] == MODE_FIN:
+                s = result["stats"]
+                st.success(f"Nhận ra đây là báo cáo tài chính. Đã lấy {s['tables']} bảng số liệu, "
+                           + ("gộp chung trong một sheet." if len(s["sheets"]) == 1 else f"chia thành các sheet: {', '.join(s['sheets'])}."))
+                if s["matched"]:
+                    st.info(f"✅ Đã đối chiếu {s['matched'] + s['off']} phép cộng trong báo cáo, {s['matched']} phép khớp."
+                            + (f" {s['fixed']} số đọc sai đã được sửa theo phép cộng (ô tô xanh, có ghi chú số cũ)." if s["fixed"] else ""))
+                if s["doubts"]:
+                    st.warning(f"Có {len(s['doubts'])} ô cần dò lại (tô vàng): " + ", ".join(s["doubts"][:30]))
+                if s["review"]:
+                    with st.expander(f"Xem {len(s['review'])} ô cần dò lại hoặc đã được sửa", expanded=bool(s["doubts"])):
+                        st.dataframe(pd.DataFrame(sorted(s["review"], key=lambda x: "đã sửa" in x[5]),
+                                                  columns=["Sheet", "Ô", "Trang PDF", "Chỉ tiêu", "Số trong Excel", "Lý do"]).fillna(""), width="stretch", hide_index=True)
+            elif result["mode"] == MODE_LAYOUT:
                 st.success(f"Đã chuyển {result['pages']} trang (tìm thấy {result['n_tables']} bảng), giữ nguyên bố cục.")
             else:
                 total_rows = sum(len(d) for _, d in result["tables"])
                 st.success(f"Đã tìm thấy {len(result['tables'])} bảng, tổng {total_rows} dòng.")
+            show_totals(result.get("checks", []))
             if result.get("scanned"):
                 st.caption("⚠️ Có trang là ảnh scan — chữ được nhận dạng tự động, hãy dò lại các con số quan trọng.")
                 if result.get("doubts"):
@@ -4297,16 +6393,17 @@ def ed_state():
 def ed_commit(new_bytes, msg):
     ed = ed_state()
     ed.pop("last_text", None)
-    ed["history"].append(ed["bytes"])
+    ed["history"].append(UndoFile(ed["bytes"]))
     ed["history"] = ed["history"][-MAX_UNDO:]
     ed["bytes"] = new_bytes
     ed["target"] = None
     ed["stamp_pos"] = None
     ed["ver"] += 1
     st.session_state["ed_msg"] = msg
+    st.session_state["gc_due"] = True
 
 
-@st.cache_data(show_spinner=False, max_entries=8)
+@st.cache_data(show_spinner=False, max_entries=8, ttl=1800)
 def cached_render(doc_hash, page_no, zoom, _b, highlight=None):
     return render_page(_b, page_no, zoom, highlight=highlight)
 
@@ -4696,7 +6793,7 @@ def page_sorter_component():
 PAGE_SORTER = page_sorter_component()
 
 
-@st.cache_data(show_spinner=False, max_entries=3)
+@st.cache_data(show_spinner=False, max_entries=3, ttl=1800)
 def thumbnails_dataurl(doc_hash, _b):
     import base64
 
@@ -4763,8 +6860,9 @@ def ui_pages(b, n, doc_hash):
                 st.rerun()
             except ValueError as e:
                 st.error(str(e))
+        ed = ed_state()  # hàm tải chỉ giữ ed, không giữ riêng một bản của file
         if sel and sel_text.strip():
-            st.download_button("📤 Tách các trang đã chọn ra file mới", extract_pages(b, sel),
+            st.download_button("📤 Tách các trang đã chọn ra file mới", lazy_download(lambda: extract_pages(ed["bytes"], sel)),
                                file_name=f"trang_{sel_text.replace(' ', '')}.pdf", mime="application/pdf",
                                width="stretch")
         st.divider()
@@ -5030,7 +7128,7 @@ def ui_edit():
         st.caption(f"Kho OCR trên máy • {sum(counts.values())} mẫu số ({len(counts)}/10 chữ số) "
                    f"và {sum(letters.values())} mẫu chữ tiếng Việt ({len(letters)} ký tự). "
                    "Dùng lại giữa các file scan khi sửa bảng và chuyển bảng sang Excel.")
-    up = st.file_uploader("Tải lên file PDF cần sửa", type=["pdf"], key="edit_up")
+    up = st.file_uploader("Tải lên file PDF cần sửa", type=["pdf"], key="edit_up", **UPLOAD_LIMIT)
     if up is not None:
         src = hashlib.md5(up.getvalue()).hexdigest()
         # Chỉ nạp khi người dùng vừa chọn file mới; file cũ còn nằm trong ô tải lên không được đè lên file ghép
@@ -5062,13 +7160,13 @@ def ui_edit():
     # Gom mức render để tiết kiệm RAM cache trên Cloud mà vẫn rõ nét khi phóng to
     zoom = 1.0 if scale_pct <= 80 else (1.4 if scale_pct <= 130 else 2.0)
     if c3.button("↩️ Hoàn tác", disabled=not ed["history"], width="stretch"):
-        ed["bytes"] = ed["history"].pop()
+        ed["bytes"] = ed["history"].pop().read()
         ed["target"], ed["stamp_pos"] = None, None
         ed["ver"] += 1
         st.session_state["ed_msg"] = "↩️ Đã hoàn tác"
         st.rerun()
     base = ed["name"].rsplit(".", 1)[0]
-    c4.download_button("⬇️ Tải PDF đã sửa", b, file_name=f"{base}_da_sua.pdf", mime="application/pdf",
+    c4.download_button("⬇️ Tải PDF đã sửa", lazy_download(lambda: ed["bytes"]), file_name=f"{base}_da_sua.pdf", mime="application/pdf",
                        type="primary", width="stretch")
     msg = st.session_state.pop("ed_msg", None)
     if msg:
@@ -5081,6 +7179,163 @@ def ui_edit():
         ui_pages(b, n, doc_hash)
     with t3:
         ui_stamp(b, page_no, zoom, doc_hash, n, disp_w=disp_w)
+# ---------------------------------------------------------------------------
+# Ghép file: bấm vào hình để chọn trang cần xoá
+# ---------------------------------------------------------------------------
+DROP_PICKER_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;font-family:"Source Sans Pro",-apple-system,sans-serif;color:#31333f}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:12px;padding:3px}
+.card{position:relative;border:2px solid #e3e5ea;border-radius:10px;padding:6px;background:#fafbfc;cursor:pointer;
+  font:inherit;color:inherit;user-select:none}
+.card:hover{border-color:#ff9c9c}
+.card:focus-visible{outline:2px solid #ff4b4b;outline-offset:1px}
+.card.deleted{border-color:#ff4b4b;border-style:dashed;background:#fff1f1}
+.card.deleted img{opacity:.3}
+.thumbwrap{height:150px;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.thumbwrap img{max-width:100%;max-height:150px;box-shadow:0 1px 3px rgba(0,0,0,.25);pointer-events:none}
+.label{margin-top:6px;font-size:13px;text-align:center}
+.card.deleted .label{color:#c62828;font-weight:600}
+</style></head><body><div class="grid" id="grid"></div>
+<script>
+function send(type,data){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data||{}),"*")}
+let version=null,cards=[],del=new Set(),sent=null;
+function height(){send("streamlit:setFrameHeight",{height:document.body.scrollHeight+10})}
+function paint(){cards.forEach(c=>{const d=del.has(c.page);c.el.classList.toggle("deleted",d);
+  c.el.setAttribute("aria-pressed",d);c.label.textContent="Trang "+c.page+(d?" · sẽ xoá":"")})}
+function build(pages){
+  const g=document.getElementById("grid");g.innerHTML="";cards=[];
+  pages.forEach(p=>{
+    const el=document.createElement("button");el.type="button";el.className="card";
+    const w=document.createElement("div");w.className="thumbwrap";
+    const img=document.createElement("img");img.src=p.src;img.alt="";w.appendChild(img);
+    const label=document.createElement("div");label.className="label";
+    el.append(w,label);
+    el.addEventListener("click",()=>{del.has(p.page)?del.delete(p.page):del.add(p.page);paint();
+      sent=Date.now()+Math.random();
+      send("streamlit:setComponentValue",{value:{pages:[...del],nonce:sent},dataType:"json"})});
+    g.appendChild(el);cards.push({page:p.page,el:el,label:label});
+  });
+}
+window.addEventListener("message",e=>{const d=e.data;if(!d||d.type!=="streamlit:render")return;const a=d.args;
+  if(a.version!==version){version=a.version;sent=null;build(a.pages)}
+  // Bấm nhanh nhiều trang: bỏ qua trạng thái cũ do máy chủ gửi về trước khi nhận lần bấm cuối
+  if(sent===null||a.nonce===sent){del=new Set(a.selected);paint()}
+  setTimeout(height,50)});
+send("streamlit:componentReady",{apiVersion:1});
+window.addEventListener("resize",height);
+</script></body></html>"""
+
+
+def drop_picker_component():
+    import tempfile
+
+    import streamlit.components.v1 as components
+
+    folder = os.path.join(tempfile.gettempdir(), "pdf_tools_drop_picker_v1")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "index.html")
+    current_html = None
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            current_html = f.read()
+    if current_html != DROP_PICKER_HTML:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(DROP_PICKER_HTML)
+    return components.declare_component("drop_picker", path=folder)
+
+
+DROP_PICKER = drop_picker_component()
+DROP_PICKER_PAGES = 40  # số trang hiện hình mỗi lượt, để file dài không bị chậm
+
+
+@st.cache_data(show_spinner=False, max_entries=12, ttl=1800)
+def drop_thumbnails(file_id, first, last, _b):
+    import base64
+
+    doc = _doc(_b)
+    out = []
+    for i in range(first - 1, last):
+        page = doc[i]
+        zoom = 255 / max(page.rect.width, page.rect.height)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        out.append({"page": i + 1, "src": "data:image/jpeg;base64," + base64.b64encode(pix.tobytes("jpeg", jpg_quality=80)).decode()})
+    doc.close()
+    return out
+
+
+def pages_to_text(pages):
+    """{1,3,4,5} -> '1, 3-5'"""
+    runs = []
+    for p in sorted(pages):
+        if runs and p == runs[-1][1] + 1:
+            runs[-1][1] = p
+        else:
+            runs.append([p, p])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def read_drop_pages(text, n):
+    """Ô 'Trang cần xoá' -> (tập trang, thông báo lỗi)."""
+    try:
+        pages = set(parse_order(text, n))
+    except PdfUserError as e:
+        return set(), str(e)
+    if len(pages) >= n:
+        return pages, "Không thể xoá hết các trang. Nếu không cần file này, hãy bỏ nó khỏi danh sách tải lên."
+    return pages, None
+
+
+def ui_merge_drops(files, counts):
+    """Chọn trang cần xoá của từng file trước khi ghép. Trả về ({vị trí file: tập trang}, còn lỗi hay không)."""
+    texts = st.session_state.setdefault("merge_drops", {})  # giữ lựa chọn của mọi file khi chuyển qua lại
+    alive = {f.file_id for f in files}
+    for fid in [k for k in texts if k not in alive]:
+        del texts[fid]
+    many = [i for i, n in enumerate(counts) if n and n > 1]
+    if many:
+        st.markdown("**🗑️ Xoá bớt trang trước khi ghép** (không bắt buộc)")
+        by_id = {files[i].file_id: i for i in many}
+        fid = st.selectbox("File cần xoá trang", list(by_id), key="merge_drop_file",
+                           format_func=lambda k: f"{by_id[k] + 1}. {files[by_id[k]].name} ({counts[by_id[k]]} trang)"
+                           if k in by_id else "")
+        i = by_id[fid]
+        n = counts[i]
+        first = 1
+        if n > DROP_PICKER_PAGES:
+            first = st.selectbox("Hiện hình các trang", list(range(1, n + 1, DROP_PICKER_PAGES)), key=f"merge_drop_group_{fid}",
+                                 format_func=lambda a: f"{a}-{min(a + DROP_PICKER_PAGES - 1, n)}")
+        last = min(first + DROP_PICKER_PAGES - 1, n)
+        text_key, pick_key = f"merge_drop_text_{fid}", f"merge_drop_pick_{fid}_{first}"
+        if text_key not in st.session_state:
+            st.session_state[text_key] = texts.get(fid, "")
+        nonces = st.session_state.setdefault("merge_drop_nonce", {})
+        picked = st.session_state.get(pick_key)
+        if picked and picked.get("nonce") != nonces.get(pick_key):  # vừa bấm vào hình: ghi lại vào ô số trang
+            nonces[pick_key] = picked.get("nonce")
+            others = {p for p in read_drop_pages(st.session_state[text_key], n)[0] if not first <= p <= last}
+            st.session_state[text_key] = pages_to_text(others | {int(p) for p in picked["pages"]})
+        texts[fid] = st.text_input("Trang cần xoá (bấm vào hình bên dưới, hoặc nhập số trang như 1, 3-5)", key=text_key)
+        selected = read_drop_pages(texts[fid], n)[0]
+        # Nhiều trang thì cho cuộn trong khung, để nút Ghép file không bị đẩy xuống quá xa
+        with st.container(height=480, border=True) if last - first >= 14 else st.container():
+            DROP_PICKER(pages=drop_thumbnails(fid, first, last, files[i].getvalue()), version=f"{fid}_{first}",
+                        selected=sorted(p for p in selected if first <= p <= last), nonce=nonces.get(pick_key),
+                        key=pick_key, default=None)
+
+    drops, notes, failed = {}, [], False
+    for i in many:
+        pages, err = read_drop_pages(texts.get(files[i].file_id, ""), counts[i])
+        if err:
+            failed = True
+            st.error(f"**{files[i].name}**: {err}")
+        elif pages:
+            drops[i] = pages
+            notes.append(f"**{files[i].name}** bỏ trang {pages_to_text(pages)}, còn {counts[i] - len(pages)} trang")
+    if notes:
+        st.info("Khi ghép: " + "; ".join(notes) + ". File gốc của bạn không bị thay đổi.")
+    return drops, failed
+
+
 def ui_merge_split():
     if not PYMUPDF:
         st.error("Cần cài thêm thư viện. Mở Terminal và chạy:")
@@ -5088,12 +7343,14 @@ def ui_merge_split():
         return
     st.subheader("🔗 Ghép nhiều file thành một")
     files = st.file_uploader("Chọn các file PDF hoặc ảnh (JPG, PNG)", type=["pdf", "png", "jpg", "jpeg"],
-                             accept_multiple_files=True, key="merge_up")
+                             accept_multiple_files=True, key="merge_up", **UPLOAD_LIMIT)
     if files:
-        rows, bad_files = [], []
+        rows, bad_files, counts = [], [], []
         for i, f in enumerate(files, start=1):
+            counts.append(None)
             try:
-                pages = str(page_count(file_to_pdf_bytes(f.getvalue(), f.name)))
+                counts[-1] = page_count(file_to_pdf_bytes(f.getvalue(), f.name))
+                pages = str(counts[-1])
             except PdfUserError:
                 pages = "có mật khẩu"
                 bad_files.append(f"**{f.name}** có mật khẩu, hãy lưu lại bản không có mật khẩu")
@@ -5105,17 +7362,23 @@ def ui_merge_split():
                                disabled=["Tên file", "Số trang"], key="merge_order")
         if bad_files:
             st.error("Chưa ghép được: " + "; ".join(bad_files) + ". Hãy bỏ hoặc thay các file này rồi ghép lại.")
-        if st.button("🔗 Ghép file", type="primary", disabled=bool(bad_files)):
+        drops, drop_failed = ui_merge_drops(files, counts)
+        order = table.sort_values("Thứ tự").index.tolist()
+        recipe = [(files[i].file_id, sorted(drops.get(i, ()))) for i in order]
+        if st.button("🔗 Ghép file", type="primary", disabled=bool(bad_files) or drop_failed):
             try:
-                order = table.sort_values("Thứ tự").index.tolist()
-                merged = merge_pdfs([file_to_pdf_bytes(files[i].getvalue(), files[i].name) for i in order])
+                merged = merge_pdfs([file_to_pdf_bytes(files[i].getvalue(), files[i].name) for i in order],
+                                    [drops.get(i, ()) for i in order])
                 st.session_state["merged"] = merged
+                st.session_state["merged_recipe"] = recipe
             except Exception as e:
                 st.error(f"Không ghép được: {e}")
-        if st.session_state.get("merged"):
+        if st.session_state.get("merged") and (drop_failed or st.session_state.get("merged_recipe") != recipe):
+            st.warning("Bạn đã đổi file, thứ tự hoặc trang cần xoá. Bấm **Ghép file** lại để có bản mới.")
+        elif st.session_state.get("merged"):
             m = st.session_state["merged"]
             c1, c2 = st.columns(2)
-            c1.download_button(f"⬇️ Tải file đã ghép ({page_count(m)} trang)", m, file_name="file_da_ghep.pdf",
+            c1.download_button(f"⬇️ Tải file đã ghép ({page_count(m)} trang)", lazy_download(lambda: m), file_name="file_da_ghep.pdf",
                                mime="application/pdf", type="primary", width="stretch")
             if c2.button("✏️ Mở file này để sửa tiếp", width="stretch"):
                 ed = ed_state()
@@ -5128,7 +7391,7 @@ def ui_merge_split():
 
     st.divider()
     st.subheader("✂️ Tách file")
-    f = st.file_uploader("Chọn file PDF cần tách", type=["pdf"], key="split_up")
+    f = st.file_uploader("Chọn file PDF cần tách", type=["pdf"], key="split_up", **UPLOAD_LIMIT)
     if f:
         b = f.getvalue()
         try:
@@ -5533,3 +7796,6 @@ with tab_edit:
     ui_edit()
 with tab_merge:
     ui_merge_split()
+if st.session_state.pop("gc_due", False):
+    gc.collect()  # các bản cũ của file còn kẹt lại sau mỗi lần sửa
+free_memory()
