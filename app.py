@@ -561,16 +561,20 @@ def whiten_tinted_paper(rgb_pil):
         return None
     k = int(paper.argmax())  # kênh sáng nhất của nền: hoa văn cùng tông gần như biến mất, mực đen vẫn đen
     gray = np.asarray(rgb_pil.getchannel(k), np.float32) * (255.0 / paper[k])
-    gray = np.clip((gray - 20) * (255.0 / 170.0), 0, 255).astype(np.uint8)
+    # Hoa văn đậm (nhiều điểm xám vừa): kéo tương phản mạnh. Nền gần sạch: kéo nhẹ, nếu không chữ in nhạt sẽ đứt nét.
+    soft = np.asarray(Image.fromarray(np.clip(gray, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.8)))[::2, ::2]
+    pattern = float(((soft > 110) & (soft < 200)).mean())
+    top = float(np.interp(pattern, (0.04, 0.065), (240.0, 190.0)))
+    gray = np.clip((gray - 20) * (255.0 / (top - 20)), 0, 255).astype(np.uint8)
     luts = [np.clip(np.arange(256) * 255.0 / max(p, 1), 0, 255).astype(np.uint8).tolist() for p in paper]
-    return Image.fromarray(gray), rgb_pil.point(luts[0] + luts[1] + luts[2])
+    return Image.fromarray(gray), rgb_pil.point(luts[0] + luts[1] + luts[2]), pattern
 
 
-def drop_pale_marks(gray):
-    """Giấy màu: chỉ giữ mảng mực có lõi đậm (chữ in); mảnh hoa văn chìm, hạt nhiễu nhạt -> trắng."""
+def drop_pale_marks(gray, core=95):
+    """Giấy màu: chỉ giữ mảng mực có lõi đậm hơn core (chữ in); mảnh hoa văn chìm, hạt nhiễu nhạt -> trắng."""
     out = np.full_like(gray, 255)
     for x0, y0, x1, y1, n, runs in components(gray < 215):
-        if n < 8 or min(int(gray[r, a:b].min()) for r, a, b in runs) > 95:
+        if n < 8 or min(int(gray[r, a:b].min()) for r, a, b in runs) > core:
             continue
         for r, a, b in runs:
             out[r, a:b] = gray[r, a:b]
@@ -609,7 +613,7 @@ def remove_streaks(gray):
     return out
 
 
-def line_ink(gray, broken=False):
+def line_ink(gray, broken=False, faint=60):
     """(mực để dò đường ngang, mực để dò đường dọc). broken: đường kẻ in chấm/mờ trên giấy màu -> nối liền theo hướng kẻ."""
     limit = _otsu_threshold(gray)
     if not broken:
@@ -624,7 +628,7 @@ def line_ink(gray, broken=False):
         # nét kẻ mảnh: đậm hơn hẳn dải ngay trên hoặc dưới nó (chữ và hoa văn thì cả vùng đều đậm)
         up, down = np.zeros_like(mean), np.zeros_like(mean)
         up[8:], down[:-8] = mean[:-8], mean[8:]
-        out.append((mean > 60) & (mean > 2 * np.maximum(up, down)))
+        out.append((mean > faint) & (mean > 2 * np.maximum(up, down)))
     return out[0], np.ascontiguousarray(out[1].T)
 
 
@@ -807,10 +811,10 @@ def _faint_grid(gray, sx, sy):
     return edges, mask, enhanced
 
 
-def detect_photo_lines(gray, sx, sy, broken=False):
+def detect_photo_lines(gray, sx, sy, broken=False, faint=60):
     """Như detect_lines nhưng cho ảnh chụp: đường kẻ có thể còn hơi nghiêng/cong nên dò theo chuỗi đoạn mực,
     rồi nắn mỗi đường về đúng một tọa độ. Các bảng trên trang dùng chung vạch cột để Excel không sinh cột vụn."""
-    binary, v_ink = line_ink(gray, broken)
+    binary, v_ink = line_ink(gray, broken, faint)
     hor = trace_lines(binary, max(int(9 / sx), 12), int(40 / sx))
     ver = trace_lines(np.ascontiguousarray(v_ink.T), max(int(5 / sy), 10), int(12 / sy))
 
@@ -868,6 +872,45 @@ def detect_photo_lines(gray, sx, sy, broken=False):
         if bottom - top > 3:
             edges.append(_line_edge(x, top, x, bottom, "v"))
     return edges + bridge_gaps(edges), _dilate(mask, 4 if broken else 2)
+
+
+def faint_grid_edges(tables, gray, sx, sy):
+    """Khung bảng in quá nhạt ở một góc trang: các vạch hàng/cột đã biết từ phần rõ của bảng, chỗ nào còn thiếu mà trên ảnh
+    vẫn thấy vệt sẫm hơn hai bên chạy dọc theo đúng vạch đó thì nối lại."""
+    img, out = gray.astype(np.float32), []
+
+    def seen(a, b, at, flat, need=9):
+        """Có vệt mờ từ a đến b tại tọa độ `at` (pixel) không."""
+        src = img if flat else img.T
+        a, b, at = int(a) + 4, int(b) - 4, int(round(at))
+        if b - a < 24 or at < 14 or at > src.shape[0] - 15:
+            return False
+        band = src[at - 13:at + 14, a:b]
+        parts = np.array_split(band, 12, axis=1)
+        hits = 0
+        for z in parts:
+            rows = z.mean(axis=1)
+            k = 8 + int(rows[8:19].argmin())
+            hits += min(rows[max(0, k - 6):k - 2].mean(), rows[k + 3:k + 7].mean()) - rows[max(0, k - 1):k + 2].mean() > 7
+        return hits >= need
+
+    for t in tables:
+        cells = [c for c in t.cells if c]
+        if len(cells) < 12:
+            continue
+        xs = [x for x, n in Counter(round(v, 1) for c in cells for v in (c[0], c[2])).items() if n >= 4]
+        ys = [y for y, n in Counter(round(v, 1) for c in cells for v in (c[1], c[3])).items() if n >= 2]
+        xs, ys = sorted(xs), sorted(ys)
+        for y in ys:
+            for a, b in zip(xs, xs[1:]):
+                if not any(min(abs(c[1] - y), abs(c[3] - y)) < 0.3 and c[0] <= a + 0.3 and c[2] >= b - 0.3 for c in cells) and seen(a / sx, b / sx, y / sy, True, 5 if (a == xs[0] or b == xs[-1]) else 9):
+                    out.append(_line_edge(a, y, b, y, "h"))
+        for x in xs:
+            for a, b in zip(ys, ys[1:]):
+                outer = x in (xs[0], xs[-1]) and a > ys[0] and b < ys[-1]
+                if not any(min(abs(c[0] - x), abs(c[2] - x)) < 0.3 and c[1] <= a + 0.3 and c[3] >= b - 0.3 for c in cells) and seen(a / sy, b / sy, x / sx, False, 3 if outer else 9):
+                    out.append(_line_edge(x, a, x, b, "v"))
+    return out
 
 
 def lost_corner_cells(tables, has_ink):
@@ -3086,6 +3129,87 @@ def read_ruled_numbers(clean, table, raw, sx, sy):
 FIN_PAGE = re.compile(r"can doi ke toan|tinh hinh tai chinh|ket qua (hoat dong )?kinh doanh|ket qua hoat dong|luu chuyen tien te|bao cao tai chinh")
 
 
+def layer_words(page, sx, sy, angle, warp):
+    """Lớp chữ máy scan đã nhận dạng sẵn, đưa về tọa độ của ảnh đã làm thẳng."""
+    out = page.extract_words(x_tolerance_ratio=0.3, y_tolerance=3, keep_blank_chars=False, use_text_flow=True)
+    back = np.linalg.inv(np.array([*warp, 1.0]).reshape(3, 3)) if warp else None  # warp là phép đổi từ ảnh thẳng về ảnh gốc
+    for w in out:
+        w["text"] = w["text"].translate(HOMOGLYPHS).strip()
+        mx, my = (w["x0"] + w["x1"]) / 2, (w["top"] + w["bottom"]) / 2
+        hw, hh = (w["x1"] - w["x0"]) / 2, (w["bottom"] - w["top"]) / 2
+        if warp:
+            u, v, t = back @ np.array([mx / sx, my / sy, 1.0])
+            mx, my = u / t * sx, v / t * sy
+        elif angle:
+            mx, my = rotate_point(mx, my, page.width / 2, page.height / 2, angle)
+        w["x0"], w["x1"], w["top"], w["bottom"] = mx - hw, mx + hw, my - hh, my + hh
+    return [w for w in out if w["text"]]
+
+
+def blend_layer(words, layer):
+    """Trang scan khó đọc mà file có sẵn lớp chữ của máy scan: đối chiếu hai bản đọc, lấp chữ bị mất và thay chữ đọc hỏng.
+    Chỉ dùng khi lớp chữ đó đáng tin (phần lớn chữ trùng với bản tự đọc, kể cả dấu tiếng Việt)."""
+    def near(a, b):
+        wide = min(a["x1"], b["x1"]) - max(a["x0"], b["x0"])
+        high = min(a["bottom"], b["bottom"]) - max(a["top"], b["top"])
+        return wide > 0.35 * min(a["x1"] - a["x0"], b["x1"] - b["x0"]) and high > 0.4 * min(a["bottom"] - a["top"], b["bottom"] - b["top"])
+
+    n = len(words)
+    parent = list(range(n + len(layer)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, w in enumerate(words):
+        for j, l in enumerate(layer):
+            if near(w, l):
+                parent[root(i)] = root(n + j)
+    groups = {}
+    for i in range(n + len(layer)):
+        groups.setdefault(root(i), ([], []))[i >= n].append(words[i] if i < n else layer[i - n])
+    plain = lambda t: re.sub(r"[^0-9a-z]", "", bare(t).lower())
+    join = lambda ws: "".join(w["text"] for w in sorted(ws, key=lambda w: w["x0"]))
+    both = [(join(a), join(b)) for a, b in groups.values() if a and b and len(plain(join(a))) >= 3]
+    same = [(a, b) for a, b in both if plain(a) == plain(b)]
+    marked = [(a, b) for a, b in same if bare(a) != a]
+    if len(both) < 15 or len(same) < 0.55 * len(both) or len(marked) >= 5 and sum(
+            re.sub(r"\W", "", a).lower() == re.sub(r"\W", "", b).lower() for a, b in marked) < 0.6 * len(marked):
+        return words
+    out, forms = [], {}
+    for w in words + layer:  # cùng một chữ khác dấu (thuê, thuế): theo cách viết gặp nhiều nhất trên trang
+        forms.setdefault(plain(w["text"]), Counter())[w["text"].lower()] += 1
+    for own, given in groups.values():
+        a, b = join(own), join(given)
+        if not given:  # mảnh vụn của hoa văn, chữ ký
+            out += [w for w in own if len(plain(w["text"])) >= 3 or w["text"] == "-"]
+            continue
+        fresh = [{"text": w["text"], "x0": w["x0"], "x1": w["x1"], "top": w["top"], "bottom": w["bottom"], "doubt": False} for w in given]
+        if not own:
+            out += [w for w in fresh if plain(w["text"])]
+            continue
+        digits = lambda t: re.sub(r"\D", "", t)
+        if plain(a) == plain(b):
+            usual = forms.get(plain(a), {})
+            keep = fresh if len(own) == len(fresh) == 1 and usual.get(b.lower(), 0) >= usual.get(a.lower(), 0) + 2 else own
+            for w in keep:
+                w["doubt"] = False
+            out += keep
+        elif len(digits(a)) >= 2 and len(digits(a)) >= 0.5 * len(plain(a)) and len(digits(b)) >= 0.5 * len(plain(b)):  # hai bản đọc ra hai số khác nhau: để người dùng dò
+            unsure = any(w.get("doubt") for w in own)
+            keep = fresh if unsure or len(digits(b)) > len(digits(a)) else own
+            for w in keep:
+                w["doubt"] = True
+            out += keep
+        elif not plain(b):
+            out += own
+        else:
+            out += fresh
+    return out
+
+
 def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=True, clean_scan=False, turned=0, fin=False):
     fin_tables = []
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -3110,7 +3234,7 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                 return analyze_page(single_page_pdf(pdf_bytes, page_no, turn), 1, use_text_strategy, use_ocr, drop_stamps, clean_scan, page_no, fin)
             tinted = whiten_tinted_paper(rgb_pil) if kind == KIND_SCAN else None
             if tinted:
-                pil, rgb_pil = tinted
+                pil, rgb_pil, pattern = tinted
             r, g, b = rgb_pil.split()
             has_color = max(ImageChops.difference(p, q).getextrema()[1] for p, q in ((r, g), (g, b), (r, b))) > 60
             photo = kind == KIND_SCAN  # mọi trang phải OCR đều đi đường đọc kỹ
@@ -3132,8 +3256,15 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                 gray = clean_image(gray)
             h_px, w_px = gray.shape
             sx, sy = page.width / w_px, page.height / h_px
-            edges, line_mask = detect_photo_lines(gray, sx, sy, bool(tinted)) if photo or warp else detect_lines(gray, sx, sy)
+            edges, line_mask = detect_photo_lines(gray, sx, sy, bool(tinted), float(np.interp(pattern, (0.04, 0.065), (45.0, 60.0))) if tinted else 60) if photo or warp else detect_lines(gray, sx, sy)
             found = find_tables(page, edges=edges)
+            extra = faint_grid_edges(found, gray, sx, sy) if tinted else []
+            if extra:
+                edges = edges + extra
+                found = find_tables(page, edges=edges)
+                pad = 4
+                for e in extra:
+                    line_mask[max(0, int(e["top"] / sy) - pad):int(e["bottom"] / sy) + pad + 1, max(0, int(e["x0"] / sx) - pad):int(e["x1"] / sx) + pad + 1] = True
             if faded_page and sum(len(t.cells) for t in found) < 6:
                 recovered, mask, enhanced = _faint_grid(np.asarray(pil), sx, sy)
                 if recovered:
@@ -3155,7 +3286,7 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
             clean = gray.copy()
             clean[line_mask] = 255
             if tinted:
-                clean = drop_pale_marks(clean)
+                clean = drop_pale_marks(clean, float(np.interp(pattern, (0.04, 0.065), (165.0, 95.0))))
 
             if kind == KIND_SCAN_TEXT:
                 # Dùng lớp chữ có sẵn (nhanh, máy scan đã OCR) nhưng xoay theo ảnh đã làm thẳng
@@ -3195,6 +3326,8 @@ def analyze_page(pdf_bytes, page_no, use_text_strategy, use_ocr, drop_stamps=Tru
                     words.append(nw)
                 height_factor = 1.12
             if kind == KIND_SCAN:
+                if tinted or faded_page:
+                    words = blend_layer(words, layer_words(page, sx, sy, angle, warp))
                 words = drop_scanner_mark(words, page.width, page.height)
                 fix_set_phrases(words)
             if tinted:  # khung hoa văn quanh mép giấy bị đọc thành chữ rời rạc nằm ngoài vùng chữ thật
